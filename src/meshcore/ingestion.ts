@@ -41,7 +41,8 @@
 
 import type { Clock, TrafficEvent } from "@dpup/meshcore-mcp";
 
-import { filterRelevant } from "./filter.js";
+import { createFilter, filterRelevant } from "./filter.js";
+import type { ConfiguredFilter } from "./filter.js";
 import { EventLog } from "./eventlog.js";
 import type { EventLogOptions } from "./eventlog.js";
 import type {
@@ -83,6 +84,14 @@ export interface IngestionOptions {
    * not tear down the subscription — the next event still flows.
    */
   onRelevantEvent?: (event: TrafficEvent) => void | Promise<void>;
+  /**
+   * Optional **pre-built** filter — the M5 seam (plan §7 "M5"; PRD §5.4
+   * layer 2). The bridge constructs this with the home public key (discovered
+   * at startup via `surveyMesh()`) folded in so layer-2 self-echo drops at
+   * ingest. When absent, the legacy pure-structural {@link filterRelevant}
+   * is used (M1's contract).
+   */
+  filter?: ConfiguredFilter;
 }
 
 /** The running ingestion pipeline plus its handles (returned by {@link startIngestion}). */
@@ -115,10 +124,18 @@ export async function startIngestion(
 
   const onRelevantEvent = opts.onRelevantEvent;
   const onError = opts.onError;
+  // M5: if a configured filter is supplied (with the home pubkey folded in),
+  // use it; otherwise fall back to the pure-structural M1 filter so existing
+  // callers keep their contract.
+  const filter = opts.filter ?? createFilter();
+  // `filterRelevant` is still referenced indirectly (re-exported via the
+  // ConfiguredFilter default), so we keep the import alive for the M1 unit
+  // surface even when ingestion takes a custom filter.
+  void filterRelevant;
 
   const subscription: TrafficSubscription = await opts.client.subscribeTraffic(
     async (events) => {
-      for (const event of filterRelevant(events)) {
+      for (const event of filter.filter(events)) {
         eventLog.record(event);
         if (onRelevantEvent !== undefined) {
           // Isolate the tap so one bad listener never tears down ingestion.

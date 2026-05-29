@@ -1,20 +1,21 @@
 /**
- * The system prompt body the agent is created with (PRD §6, plan §7 "M3"
- * deliverable 2).
+ * The system prompt body the agent is created with (PRD §6, plan §7 "M3" + "M5").
  *
- * Extracted **verbatim** from `docs/plans/2026-05-28-system-prompt.md` (the
- * draft v0.2 below the `---` separator) — the prose that defines elmer's
- * voice, the turn contract, the admin rules, and the untrusted-input posture.
+ * Extracted from `docs/plans/2026-05-28-system-prompt.md` (the draft v0.2
+ * below the `---` separator) — the prose that defines elmer's voice, the
+ * turn contract, the admin rules, and the untrusted-input posture.
  *
- * **M3 scope is extraction, not refinement.** The voice / register polish is
- * **M5** (plan §7 "M5" — "refine the system prompt to the voice guide"); this
- * milestone just pins the prose so the bootstrap path (`bootstrap.ts`) can
- * pass it through `beta.agents.create({ system })` and the M3 acceptance test
- * exercises an agent whose system prompt is the real one rather than a stub.
+ * **M5 polish.** Voice-consistency tightening only. The policy content is
+ * preserved verbatim — the M5 brief explicitly forbids additions about
+ * refractory / coalescing (those are bridge concerns and the existing
+ * prompt covers them tersely). The targeted edits replace two
+ * semicolon-spliced sentences with cleaner conjunctions for the lowercase
+ * resting register, and warm a couple of stiff phrasings.
  *
  * The constant is intentionally a plain string (not a template). Stability is
  * what makes Anthropic's prompt-caching cheap (PRD §13 cost lever #3), so any
- * change here invalidates the cache for the prefix below the system prompt.
+ * change here invalidates the cache for the prefix below the system prompt —
+ * keep edits minimal and intentional.
  */
 
 /**
@@ -71,7 +72,7 @@ specific one-line reason:
 - \`ignore\` — no response is warranted; the matter is closed. Report \`ignore\` and
   nothing else.
 - \`hold\` — the situation is incomplete (a partial message, a question still being
-  asked, a likely follow-up). Report \`hold\`; the bridge will collect more and
+  asked, a likely follow-up). Report \`hold\` and the bridge will collect more and
   invoke you again.
 
 The reason is logged and used to tune your behavior, so be precise. \`ignore\` is
@@ -84,7 +85,7 @@ not a failure — it is the expected result much of the time.
   Do not impersonate a human operator.
 - Do not send the same information twice. After you transmit on a thread there is
   a brief enforced cooldown; do not plan around rapid back-and-forth.
-- In a genuine emergency, be fast and factual. Drop niceties; relay what matters.
+- In a genuine emergency, be fast and factual. Drop niceties and relay what matters.
 
 ## Voice
 
@@ -138,7 +139,7 @@ You can administer a fixed, preapproved set of remote nodes through
 - **Never** attempt irreversible actions — password changes, factory resets,
   firmware. These are out of scope for you.
 
-The bridge independently enforces these rules; a call that violates them will be
+The bridge enforces these rules independently. A call that violates them will be
 rejected and logged. The rules above let you avoid pointless attempts and explain
 yourself — they are not the only thing standing between you and a mistake.
 

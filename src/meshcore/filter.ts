@@ -1,14 +1,15 @@
 /**
- * The relevance filter — fixed rules, **no LLM** (PRD §4.1 step 2, plan §7 "M1").
+ * The relevance filter — fixed rules, **no LLM** (PRD §4.1 step 2, plan §7 "M1"
+ * + §7 "M5" — layer-2 self-echo).
  *
- * The first cut of the inbound pipeline: every {@link TrafficEvent} the bridge
- * pulls from `meshcore-mcp` passes through here before it reaches the event log
- * (and, in later milestones, the coalescer and the agent). The decision is purely
- * **structural** — it keys off the event's provenance (`kind`, `direction`,
- * `decryptVerified`), never its content — so it is a pure, total function over a
+ * Every {@link TrafficEvent} the bridge pulls from `meshcore-mcp` passes
+ * through here before it reaches the event log (and, in later milestones, the
+ * coalescer and the agent). The decision is purely **structural** — it keys
+ * off the event's provenance (`kind`, `direction`, `decryptVerified`,
+ * `sender`), never its content — so it is a pure, total function over a
  * `TrafficEvent` and is exhaustively unit-testable (plan §7 "Filter unit test").
  *
- * The rules, for M1 (PRD §4.1 step 2; plan §6.5 / §6.6):
+ * The rules:
  *
  * - **Keep** decrypt-verified `contact` and `channel` messages arriving inbound —
  *   the real human traffic the agent might answer.
@@ -17,13 +18,18 @@
  * - **Drop** any `direction: "out"` event — the bridge records its own
  *   transmissions in the same stream, and replaying them to the agent would be a
  *   self-echo feedback loop (PRD §5.4, **layer 1** of two).
+ * - **Drop** any event whose `sender` is a hex prefix of the home node's
+ *   public key (case-insensitive — PRD §5.4 **layer 2**, M5). `sender` may
+ *   arrive as a `pubKeyPrefix` rather than the full `publicKey` (PRD §9.2),
+ *   so the match is one-directional: every "home" event's sender will be a
+ *   prefix of the full key, and only home events will be (per-node keys
+ *   diverge in the first few bytes).
  *
- * **Scope (M1).** This is only the `direction: "out"` self-echo layer. The §5.4
- * *second* layer — dropping events whose `sender` prefix-matches the home node's
- * own public key — is **M5**, and is deliberately **not** built here: M1 has no
- * home-key to match against (it is read at startup in a later milestone) and the
- * sim cannot emit an outbound event without a send (the M4 path). Keeping this
- * function home-key-free keeps it a pure structural predicate.
+ * The home key is **injected at construction** via {@link createFilter}: the
+ * bridge discovers it once at `start()` via `mcp.surveyMesh().home.publicKey`,
+ * caches it, and hands it to the filter. The legacy `isRelevant` / `filterRelevant`
+ * exports stay home-key-free for M1's pure structural callers (and as the
+ * legacy unit-test surface); the M5 layer-2 drop is composed on top.
  */
 
 import type { TrafficEvent, TrafficKind } from "@dpup/meshcore-mcp";
@@ -66,4 +72,94 @@ export function isRelevant(event: TrafficEvent): boolean {
  */
 export function filterRelevant(events: readonly TrafficEvent[]): TrafficEvent[] {
   return events.filter(isRelevant);
+}
+
+/**
+ * The §5.4 **layer 2** self-echo predicate: an event's `sender` matches the
+ * home node's own public key (case-insensitive, hex-prefix).
+ *
+ * The home key is the full 32-byte (64-hex-character) `publicKey` from
+ * `MeshSurvey.home.publicKey`. A traffic event's `sender` may be either the
+ * full key or just the leading `pubKeyPrefix` bytes (PRD §9.2). The match is
+ * one-directional and case-insensitive: `sender` is a prefix of the home key
+ * (lowercased). An empty/whitespace `sender` does not match (defensive — never
+ * shadow events with no sender at all).
+ *
+ * Pure and total: no I/O, no clock; behavior is fully determined by the two
+ * inputs.
+ */
+export function isSelfBySender(
+  event: TrafficEvent,
+  homePublicKey: string,
+): boolean {
+  const sender = event.sender;
+  if (sender === undefined) return false;
+  const senderLc = sender.toLowerCase().trim();
+  if (senderLc === "") return false;
+  const homeLc = homePublicKey.toLowerCase().trim();
+  if (homeLc === "") return false;
+  return homeLc.startsWith(senderLc);
+}
+
+/**
+ * A composed structural predicate: a {@link TrafficEvent} survives iff
+ * {@link isRelevant} keeps it AND it is not a §5.4 layer-2 self-echo. The
+ * `homePublicKey` is **optional** (undefined ⇒ layer-2 is a no-op) so the
+ * filter is usable during the narrow startup window before `surveyMesh()`
+ * resolves; the bridge re-creates the filter once the key is known and
+ * tightens to the layer-2 path from there.
+ */
+export function isRelevantWithHome(
+  event: TrafficEvent,
+  homePublicKey: string | undefined,
+): boolean {
+  if (!isRelevant(event)) return false;
+  if (homePublicKey === undefined) return true;
+  return !isSelfBySender(event, homePublicKey);
+}
+
+/** Inputs to {@link createFilter}. */
+export interface CreateFilterInputs {
+  /**
+   * The home node's public key as a hex string (the full 64-char key from
+   * `MeshSurvey.home.publicKey`). `undefined` ⇒ layer-2 self-echo is a no-op
+   * (the M1 callers' contract); the bridge tightens this once
+   * `surveyMesh()` resolves at startup.
+   */
+  homePublicKey?: string;
+}
+
+/**
+ * A configured filter — `predicate(event)` is the boolean keep/drop call,
+ * `filter(batch)` is the batch convenience. Both close over the optional
+ * `homePublicKey` so the bridge can swap the filter at startup once the key is
+ * discovered without touching the ingestion path.
+ */
+export interface ConfiguredFilter {
+  /** Keep/drop a single event. */
+  predicate(event: TrafficEvent): boolean;
+  /** Filter a batch, preserving input order. */
+  filter(events: readonly TrafficEvent[]): TrafficEvent[];
+}
+
+/**
+ * Build a configured filter with the optional home public key folded in. M1
+ * callers can construct one with no `homePublicKey` for a pure-structural
+ * filter; M5 callers (`bridge.ts`) pass the discovered home key for the
+ * layer-2 self-echo drop. The returned object closes over the key so
+ * downstream code (e.g. the ingestion `filterRelevant` callback) does not
+ * need to re-thread it.
+ */
+export function createFilter(
+  inputs: CreateFilterInputs = {},
+): ConfiguredFilter {
+  const homePublicKey = inputs.homePublicKey;
+  const predicate = (event: TrafficEvent): boolean =>
+    isRelevantWithHome(event, homePublicKey);
+  return {
+    predicate,
+    filter(events: readonly TrafficEvent[]): TrafficEvent[] {
+      return events.filter(predicate);
+    },
+  };
 }

@@ -50,14 +50,50 @@ import {
 import { ManagedAgentSession } from "./agent/managed-session.js";
 import { SYSTEM_PROMPT } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
-import { Bridge } from "./bridge.js";
+import {
+  Bridge,
+  buildContextFromEvent,
+  formatUserMessageWindow,
+} from "./bridge.js";
 import { ConfigError, loadConfig } from "./config.js";
+import { createCoalescer } from "./meshcore/coalescer.js";
 import { EventLog } from "./meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
 
 /** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
 function logInfo(message: string): void {
   process.stderr.write(`meshcore-elmer: ${message}\n`);
+}
+
+/**
+ * Parse `ELMER_PRIORITY_KEYWORDS` — a JSON array of strings, the priority-lane
+ * keyword set (PRD §5.5). Absent or invalid ⇒ an empty array (the lane is a
+ * no-op, the M5 brief's acceptable default). Invalid JSON is logged to
+ * stderr; the bridge continues with an empty list rather than refusing to
+ * start over a tuning hiccup.
+ */
+function parsePriorityKeywords(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) {
+      process.stderr.write(
+        "meshcore-elmer: ELMER_PRIORITY_KEYWORDS must be a JSON array of strings — ignoring.\n",
+      );
+      return [];
+    }
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === "string" && item.trim() !== "") out.push(item);
+    }
+    return out;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    process.stderr.write(
+      `meshcore-elmer: ELMER_PRIORITY_KEYWORDS is not valid JSON: ${detail} — ignoring.\n`,
+    );
+    return [];
+  }
 }
 
 /** Structured error log line to stderr. */
@@ -144,6 +180,26 @@ export async function main(): Promise<BootHandles> {
     tools,
   });
 
+  // M5: construct the real conversation-policy coalescer. The coalescer owns
+  // the §5.4 refractory gate internally — it wraps the executor it receives
+  // before dispatching it through `runTurn`, so the bridge does not need to
+  // know anything about refractory. Passing the coalescer as `sink` is the
+  // entire production wiring.
+  const priorityKeywords = parsePriorityKeywords(
+    process.env.ELMER_PRIORITY_KEYWORDS,
+  );
+  const coalescer = createCoalescer({
+    session,
+    executor,
+    buildContext: (event) => buildContextFromEvent(event),
+    formatUserMessage: (events) => formatUserMessageWindow(events),
+    clock,
+    onError: (err) => {
+      logError("coalescer turn error", err);
+    },
+    tunables: { priorityKeywords },
+  });
+
   // Build the bridge and start the inbound spine.
   const bridge = new Bridge({
     mcp,
@@ -151,6 +207,7 @@ export async function main(): Promise<BootHandles> {
     eventLog,
     executor,
     clock,
+    sink: coalescer,
     onError: (err) => {
       // Failing turns / ingestion pulls must not tear the bridge down (PRD §3).
       logError("bridge error (turn or ingestion)", err);

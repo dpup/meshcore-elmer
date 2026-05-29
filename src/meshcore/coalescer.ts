@@ -1,0 +1,592 @@
+/**
+ * The M5 conversation-policy coalescer — the real {@link WindowSink} that
+ * replaces M4's trivial 1:1 sink (PRD §5; plan §7 "M5").
+ *
+ * meshcore-elmer's defining property is *not replying*. The PRD's §5.1
+ * separates two decisions over-eager bots collapse into one — **when to think**
+ * (bridge, cheap rules + timers) and **whether to speak** (agent, semantic
+ * judgment). This module is the first half. It buffers inbound events per
+ * thread, lets bursts settle, fires one turn per coalesced window, enforces a
+ * post-reply refractory cooldown, and bypasses the window for a configured
+ * priority lane (PRD §5.5).
+ *
+ * Everything time-domain runs on the **injected `Clock`** — `SystemClock` in
+ * production, `SimClock` in tests — so the whole policy is testable in virtual
+ * time by `SimClock.advance(...)` (plan §4). The coalescer never calls
+ * `Date.now()` or the global `setTimeout`/`setInterval` — eslint enforces this
+ * across `src/`.
+ *
+ * ### What this ships (PRD §5.2 / §5.3 / §5.4 / §5.5 / §5.6)
+ *
+ * - **Per-thread state.** Keyed by `channel:<channelIdx>` for channel events
+ *   and `contact:<sender>` for DMs (sender may be a hex prefix per PRD §9.2 —
+ *   that is fine as a thread key; the agent sees the same sender in the
+ *   userMessage). Each thread carries a buffer, a debounce timer handle, a
+ *   max-wait deadline + handle, and a refractory deadline.
+ * - **Trailing debounce.** Each new event resets the thread's debounce timer
+ *   to `WINDOW_CHANNEL` / `WINDOW_DIRECTED`.
+ * - **`MAX_WAIT` cap.** From the **first** buffered event in a window, the
+ *   window fires no later than `MAX_WAIT` regardless of further activity. The
+ *   cap is preserved across `hold` re-arms so an unbounded hold can never
+ *   starve.
+ * - **Out-of-order tolerance.** Buffered events are sorted by `at` when the
+ *   window assembles the userMessage; the agent's prompt already warns it may
+ *   see events out of arrival order.
+ * - **Window fires into a turn.** `formatUserMessage` is reused from the
+ *   bridge (PRD §5.2 provenance tags). The turn's `TurnContext` is derived
+ *   from the **latest** buffered event (the one closing the window) — keeping
+ *   the §8 admin gate's channel/contact identity tied to the trigger.
+ * - **Turn serialization.** A single global chain serializes
+ *   {@link AgentSession.runTurn} calls — concurrent turns against one
+ *   long-lived session would race (PRD §10), so each window's turn waits for
+ *   the previous turn to resolve. `flush()` awaits that chain plus drains
+ *   every open window.
+ * - **`hold` re-arms.** The original buffer + max-wait deadline survive; a
+ *   fresh debounce restarts but max-wait is **not** reset (no infinite
+ *   extension via re-firing max-wait).
+ * - **`ignore`.** Clear the buffer, no transmit, no refractory.
+ * - **`reply`.** Clear the buffer; if a `send_mesh_message` was actually
+ *   executed during the turn (the coalescer observes the executor seam), arm
+ *   refractory on that thread (`refractoryUntil = now + REFRACTORY`).
+ * - **Refractory enforcement.** The coalescer exposes
+ *   {@link Coalescer.canTransmit}; the bridge wraps the executor so a
+ *   `send_mesh_message` for a thread in refractory returns an error-shaped
+ *   `ToolResult` and never reaches the device. The coalescer keeps driving
+ *   turns during refractory — the agent might `ignore` or `hold` — but the
+ *   *transmit* is blocked at the executor seam.
+ * - **Priority lane.** A configured keyword set; case-insensitive substring
+ *   match on `event.text`. A priority hit fires the window after
+ *   `PRIORITY_WINDOW` (default 3s), bypassing `WINDOW_*`, and (per PRD §5.5
+ *   "the exception is fast") **also bypasses refractory** at the executor
+ *   seam — emergency traffic transmits even mid-cooldown.
+ *
+ * ### Scope (M5)
+ *
+ * This module owns the conversation policy at the bridge layer only. Out of
+ * scope and deferred to later milestones: the autonomous scheduled-check
+ * driver (M6 `supervisor.ts`), the gated/confirmation flow (M7 `confirm.ts`),
+ * and the §8 admin authority / per-node policy / audit log (M8 `admin/*`).
+ */
+
+import type { Clock, TimerHandle, TrafficEvent } from "@dpup/meshcore-mcp";
+
+import type {
+  AgentSession,
+  ToolExecutor,
+  ToolResult,
+  TurnContext,
+  TurnOutcome,
+} from "../agent/session.js";
+import { TOOL_NAMES } from "../agent/tools.js";
+import type { WindowSink } from "../bridge.js";
+
+// ---------------------------------------------------------------------------
+// Tunables (PRD §5.6 — "Tunable parameters"). Defaults are exported as
+// constants so tests and the entrypoint can reuse them without re-deriving.
+// ---------------------------------------------------------------------------
+
+/** Trailing debounce window for ambient channel traffic (PRD §5.6). */
+export const WINDOW_CHANNEL_DEFAULT_MS = 30_000;
+/** Trailing debounce window for directed messages and DMs (PRD §5.6). */
+export const WINDOW_DIRECTED_DEFAULT_MS = 12_000;
+/** Hard cap from first buffered event in a window (PRD §5.6). */
+export const MAX_WAIT_DEFAULT_MS = 90_000;
+/** Per-thread cooldown after a transmission (PRD §5.6). */
+export const REFRACTORY_DEFAULT_MS = 120_000;
+/** Window for priority-lane events (PRD §5.5, §5.6). */
+export const PRIORITY_WINDOW_DEFAULT_MS = 3_000;
+
+/** Coalescer tunables. All durations in injected-clock milliseconds. */
+export interface CoalescerTunables {
+  /** Trailing debounce for channel events. Default: 30 s. */
+  windowChannelMs?: number;
+  /** Trailing debounce for contact (DM) events. Default: 12 s. */
+  windowDirectedMs?: number;
+  /** Hard cap from the first buffered event in a window. Default: 90 s. */
+  maxWaitMs?: number;
+  /** Per-thread refractory cooldown after a transmission. Default: 120 s. */
+  refractoryMs?: number;
+  /** Window for priority-lane events. Default: 3 s. */
+  priorityWindowMs?: number;
+  /**
+   * Priority keyword list (PRD §5.5). Case-insensitive substring match
+   * against `event.text`. Empty by default — a deployment configures this
+   * via `ELMER_PRIORITY_KEYWORDS` (PRD §15 question 7; entrypoint).
+   */
+  priorityKeywords?: readonly string[];
+}
+
+// ---------------------------------------------------------------------------
+// Construction inputs
+// ---------------------------------------------------------------------------
+
+/**
+ * Inputs to {@link createCoalescer} — the bridge dependencies the coalescer
+ * needs to dispatch a turn and the formatter callbacks that render the
+ * userMessage / turn context. Shape mirrors `TrivialWindowSinkInputs` so the
+ * bridge can swap one for the other behind the {@link WindowSink} seam.
+ */
+export interface CoalescerInputs {
+  /** The {@link AgentSession} every coalesced window runs against. */
+  session: AgentSession;
+  /** The {@link ToolExecutor} the session dispatches custom tools through. */
+  executor: ToolExecutor;
+  /**
+   * Build the per-turn {@link TurnContext} from the window's **latest**
+   * event (the one whose channel/sender opened — and closes — the turn).
+   */
+  buildContext: (event: TrafficEvent) => TurnContext;
+  /**
+   * Render the userMessage text for an assembled window. The coalescer
+   * passes every buffered event for the thread, sorted by `at`. The bridge
+   * owns the format (PRD §5.2 provenance tags); the coalescer is generic.
+   */
+  formatUserMessage: (events: readonly TrafficEvent[]) => string;
+  /** The injected clock — every timer and refractory deadline runs on it. */
+  clock: Clock;
+  /** Diagnostic hook for a session/SDK throw or an executor failure. */
+  onError?: (err: unknown) => void;
+  /** Tunables (PRD §5.6). Defaults applied per-field. */
+  tunables?: CoalescerTunables;
+}
+
+// ---------------------------------------------------------------------------
+// Public seam: the coalescer's {@link WindowSink} surface + the refractory
+// gate the bridge consults at the executor seam.
+// ---------------------------------------------------------------------------
+
+/**
+ * The coalescer's public shape: a {@link WindowSink} (so the bridge can drop
+ * it in for the trivial sink with no wiring change) plus the refractory gate
+ * the executor wrapper consults.
+ *
+ * - `push(event)` — buffer the event into its thread and (re)arm its window.
+ * - `flush()` — drain every open window (fire each as a turn) and await turn
+ *   chain quiescence.
+ * - `canTransmit(threadKey)` — `true` unless that thread is in refractory and
+ *   the **current turn** is not a priority bypass. The bridge calls this from
+ *   the executor wrapper around `send_mesh_message`.
+ * - `currentTurnIsPriority()` — `true` while a turn that originated from a
+ *   priority window is in flight; lets the executor wrapper override
+ *   refractory for emergency traffic (PRD §5.5).
+ * - `threadKeyOfContext(ctx)` — the bridge derives the thread key for the
+ *   active turn from the same {@link TurnContext} the executor receives.
+ */
+export interface Coalescer extends WindowSink {
+  /**
+   * `true` iff a transmit on `threadKey` is currently allowed. Returns
+   * `false` while the thread is in refractory and the active turn is not a
+   * priority bypass (PRD §5.4 / §5.5).
+   */
+  canTransmit(threadKey: string): boolean;
+  /** `true` while a priority-window turn is in flight (PRD §5.5). */
+  currentTurnIsPriority(): boolean;
+  /**
+   * Derive the thread key a {@link TurnContext} corresponds to. The bridge
+   * uses this in the executor wrapper to look up refractory state for the
+   * current turn without re-implementing the keying rules.
+   */
+  threadKeyOfContext(ctx: TurnContext): string | undefined;
+  /**
+   * Called by the bridge after the executor actually performed a
+   * `send_mesh_message` on a thread — the coalescer records the transmit so
+   * the **next** outcome resolution can arm refractory. The transmit happens
+   * before `report_outcome` fires; arming on the *outcome* alone would miss
+   * the timing. Kept on the coalescer to keep refractory state in one place.
+   */
+  noteTransmit(threadKey: string): void;
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-thread state
+// ---------------------------------------------------------------------------
+
+interface ThreadState {
+  /** Stable thread key (`channel:<idx>` or `contact:<sender>`). */
+  readonly key: string;
+  /** Events buffered for this thread; assembled+sorted at fire-time. */
+  buffer: TrafficEvent[];
+  /** Active debounce timer handle, or undefined if no window open. */
+  debounceHandle?: TimerHandle;
+  /** Active max-wait timer handle, set on the first buffered event. */
+  maxWaitHandle?: TimerHandle;
+  /**
+   * Absolute clock time the max-wait timer was originally scheduled for —
+   * preserved across `hold` re-arms so the cap is honored.
+   */
+  maxWaitDeadline?: number;
+  /**
+   * Set when the open window was opened (or re-opened by a priority hit) on
+   * the priority lane. `priority` windows use {@link PRIORITY_WINDOW_DEFAULT_MS}
+   * for debounce and (per PRD §5.5) the executor seam treats their resulting
+   * turn as a refractory bypass.
+   */
+  priority: boolean;
+  /**
+   * Absolute clock time refractory ends, or undefined. Compared against
+   * `clock.now()` at `canTransmit` time; an absent value means free.
+   */
+  refractoryUntil?: number;
+  /** `true` while a turn driven from this thread is in flight. */
+  turnInFlight: boolean;
+  /**
+   * Captured when a turn for this thread starts: did the executor see a
+   * `send_mesh_message` during the turn? The coalescer arms refractory only
+   * if the outcome is `reply` AND a transmit was actually issued. Reset on
+   * the next turn start.
+   */
+  transmittedThisTurn: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Implementation
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a coalescer. The returned object is both a {@link WindowSink} (so the
+ * bridge can pass it as `inputs.sink`) and a {@link Coalescer} (so the bridge
+ * can consult refractory state from the executor wrapper).
+ */
+export function createCoalescer(inputs: CoalescerInputs): Coalescer {
+  const tun = inputs.tunables ?? {};
+  const WINDOW_CHANNEL = tun.windowChannelMs ?? WINDOW_CHANNEL_DEFAULT_MS;
+  const WINDOW_DIRECTED = tun.windowDirectedMs ?? WINDOW_DIRECTED_DEFAULT_MS;
+  const MAX_WAIT = tun.maxWaitMs ?? MAX_WAIT_DEFAULT_MS;
+  const REFRACTORY = tun.refractoryMs ?? REFRACTORY_DEFAULT_MS;
+  const PRIORITY_WINDOW = tun.priorityWindowMs ?? PRIORITY_WINDOW_DEFAULT_MS;
+  const priorityKeywords = (tun.priorityKeywords ?? []).map((k) =>
+    k.toLowerCase(),
+  );
+
+  /** Threads by key. */
+  const threads = new Map<string, ThreadState>();
+  /**
+   * Global turn-serialization chain — only one `runTurn` ever runs against
+   * the one long-lived session at a time (PRD §10).
+   */
+  let chain: Promise<void> = Promise.resolve();
+  /** Thread key of the turn currently in flight (or undefined). */
+  let activeTurnKey: string | undefined;
+  /** Whether the active turn was opened on the priority lane. */
+  let activeTurnPriority = false;
+
+  const ensureThread = (key: string): ThreadState => {
+    let t = threads.get(key);
+    if (t === undefined) {
+      t = {
+        key,
+        buffer: [],
+        priority: false,
+        turnInFlight: false,
+        transmittedThisTurn: false,
+      };
+      threads.set(key, t);
+    }
+    return t;
+  };
+
+  const threadKeyOfEvent = (event: TrafficEvent): string | undefined => {
+    if (event.kind === "channel") {
+      if (event.channelIdx === undefined) return undefined;
+      return `channel:${event.channelIdx}`;
+    }
+    if (event.kind === "contact") {
+      const sender = event.sender;
+      if (sender === undefined || sender.trim() === "") return undefined;
+      return `contact:${sender}`;
+    }
+    return undefined;
+  };
+
+  const threadKeyOfContext = (ctx: TurnContext): string | undefined => {
+    if (ctx.kind === "channel" && ctx.channelIdx !== undefined) {
+      return `channel:${ctx.channelIdx}`;
+    }
+    if (ctx.kind === "contact" && ctx.contactKey !== undefined) {
+      return `contact:${ctx.contactKey}`;
+    }
+    return undefined;
+  };
+
+  const isPriorityEvent = (event: TrafficEvent): boolean => {
+    if (priorityKeywords.length === 0) return false;
+    const text = event.text;
+    if (text === undefined || text.trim() === "") return false;
+    const haystack = text.toLowerCase();
+    for (const kw of priorityKeywords) {
+      if (kw === "") continue;
+      if (haystack.includes(kw)) return true;
+    }
+    return false;
+  };
+
+  /** Cancel any debounce + max-wait timers on the thread. */
+  const cancelTimers = (t: ThreadState): void => {
+    if (t.debounceHandle !== undefined) {
+      inputs.clock.clearTimeout(t.debounceHandle);
+      t.debounceHandle = undefined;
+    }
+    if (t.maxWaitHandle !== undefined) {
+      inputs.clock.clearTimeout(t.maxWaitHandle);
+      t.maxWaitHandle = undefined;
+    }
+  };
+
+  /** Schedule a debounce timer for the thread, replacing any existing one. */
+  const armDebounce = (t: ThreadState, debounceMs: number): void => {
+    if (t.debounceHandle !== undefined) {
+      inputs.clock.clearTimeout(t.debounceHandle);
+    }
+    t.debounceHandle = inputs.clock.setTimeout(() => {
+      t.debounceHandle = undefined;
+      fire(t);
+    }, debounceMs);
+  };
+
+  /**
+   * Arm or refresh the max-wait timer for the thread. Called on a fresh
+   * window (no max-wait yet) and on `hold` re-arms (max-wait *not* reset —
+   * only re-scheduled against the original deadline).
+   */
+  const armMaxWait = (
+    t: ThreadState,
+    nowMs: number,
+    capMs: number,
+    isFreshWindow: boolean,
+  ): void => {
+    if (isFreshWindow || t.maxWaitDeadline === undefined) {
+      t.maxWaitDeadline = nowMs + capMs;
+    }
+    if (t.maxWaitHandle !== undefined) {
+      inputs.clock.clearTimeout(t.maxWaitHandle);
+      t.maxWaitHandle = undefined;
+    }
+    const remaining = Math.max(0, t.maxWaitDeadline - nowMs);
+    t.maxWaitHandle = inputs.clock.setTimeout(() => {
+      t.maxWaitHandle = undefined;
+      fire(t);
+    }, remaining);
+  };
+
+  /**
+   * Internal {@link ToolExecutor} wrapper that enforces the §5.4 refractory
+   * gate at the executor seam. Owning this here (rather than in the bridge)
+   * is the architecturally clean factoring: refractory state, the
+   * `canTransmit`/`noteTransmit` API, and the turn-dispatch loop all live in
+   * the coalescer — the bridge stays a plain wire from ingestion to sink.
+   *
+   * Behavior (PRD §5.4 / §5.5):
+   *
+   * 1. For `send_mesh_message`: derive the thread key from the
+   *    {@link TurnContext}, and if the thread is in refractory (and the
+   *    active turn is not a priority bypass — see {@link canTransmit})
+   *    short-circuit with an error-shaped {@link ToolResult}. Never throws.
+   * 2. Otherwise dispatch to the caller-supplied inner executor. On a
+   *    non-error result (`!content.startsWith("error:")`) note the transmit
+   *    so the next `reply` outcome arms refractory.
+   * 3. Every other tool name passes through unchanged.
+   */
+  const wrappedExecutor: ToolExecutor = async (
+    name,
+    input,
+    ctx,
+  ): Promise<ToolResult> => {
+    if (name === TOOL_NAMES.SEND_MESH_MESSAGE) {
+      const threadKey = threadKeyOfContext(ctx);
+      if (threadKey !== undefined && !canTransmit(threadKey)) {
+        return {
+          content:
+            `error: send_mesh_message blocked by refractory cooldown on thread ` +
+            `${threadKey} — wait for the cooldown to elapse or report ignore/hold`,
+        };
+      }
+      const result = await inputs.executor(name, input, ctx);
+      if (
+        threadKey !== undefined &&
+        !result.content.startsWith("error:")
+      ) {
+        noteTransmit(threadKey);
+      }
+      return result;
+    }
+    return inputs.executor(name, input, ctx);
+  };
+
+  /**
+   * Fire the thread's open window: cancel timers, assemble the userMessage
+   * from a sorted snapshot, build the {@link TurnContext}, and chain a
+   * `runTurn` onto the global serialization chain.
+   *
+   * No-op if the thread has no buffered events (defensive: a max-wait
+   * could race a debounce; whichever fires first wins, the other becomes a
+   * no-op).
+   */
+  const fire = (t: ThreadState): void => {
+    cancelTimers(t);
+    if (t.buffer.length === 0) {
+      return;
+    }
+    // Snapshot the buffer so a parallel `push` mid-turn into the same
+    // thread doesn't get sucked into this window. Sort by `at` for the
+    // out-of-order tolerance contract (PRD §5.2).
+    const snapshot = t.buffer.slice().sort((a, b) => a.at - b.at);
+    const trigger = snapshot[snapshot.length - 1];
+    if (trigger === undefined) return;
+    const ctx = inputs.buildContext(trigger);
+    const userMessage = inputs.formatUserMessage(snapshot);
+    const wasPriority = t.priority;
+
+    // Clear pre-fire state — the buffer belongs to the in-flight turn.
+    // `hold` will re-buffer; `ignore`/`reply` leave it cleared.
+    t.buffer = [];
+    t.priority = false;
+    t.turnInFlight = true;
+    t.transmittedThisTurn = false;
+
+    chain = chain.then(async () => {
+      activeTurnKey = t.key;
+      activeTurnPriority = wasPriority;
+      let outcome: TurnOutcome | null = null;
+      try {
+        const result = await inputs.session.runTurn(
+          userMessage,
+          ctx,
+          wrappedExecutor,
+        );
+        outcome = result.outcome;
+      } catch (err) {
+        if (inputs.onError !== undefined) inputs.onError(err);
+      } finally {
+        // Resolve the outcome → policy mapping in one place. The session
+        // may have terminated without a `report_outcome` (degenerate path);
+        // treat as `ignore` so a missing outcome cannot starve a thread.
+        const decision = outcome?.decision ?? "ignore";
+        try {
+          if (decision === "hold") {
+            // Re-arm: keep cleared state's buffer? No — `hold` means more
+            // is coming and the *just-fired* events PLUS any pending should
+            // both be considered next time. The brief: "keep the buffer,
+            // restart the debounce timer, keep the original max-wait
+            // deadline". So we re-buffer the snapshot the turn ran on, then
+            // re-arm debounce; max-wait deadline survives.
+            t.buffer = snapshot.concat(t.buffer);
+            const nowMs = inputs.clock.now();
+            // Use the debounce window of the originating context (kind), or
+            // the priority debounce if this was a priority turn — though
+            // a hold on a priority window is uncommon, the cap stays.
+            const debounceMs = wasPriority
+              ? PRIORITY_WINDOW
+              : ctx.kind === "channel"
+                ? WINDOW_CHANNEL
+                : WINDOW_DIRECTED;
+            armDebounce(t, debounceMs);
+            // Re-arm max-wait against the original deadline (do not reset).
+            armMaxWait(t, nowMs, MAX_WAIT, false);
+            // Priority survives a hold so the bypass is preserved.
+            t.priority = wasPriority;
+          } else if (decision === "reply") {
+            // Arm refractory iff the executor actually transmitted.
+            if (t.transmittedThisTurn) {
+              t.refractoryUntil = inputs.clock.now() + REFRACTORY;
+            }
+          }
+          // `ignore` ⇒ nothing.
+        } finally {
+          t.turnInFlight = false;
+          t.transmittedThisTurn = false;
+          activeTurnKey = undefined;
+          activeTurnPriority = false;
+          // GC empty, idle threads to keep the map bounded.
+          if (
+            t.buffer.length === 0 &&
+            t.debounceHandle === undefined &&
+            t.maxWaitHandle === undefined &&
+            t.refractoryUntil === undefined
+          ) {
+            threads.delete(t.key);
+          }
+        }
+      }
+    });
+  };
+
+  // -------------------------------------------------------------------------
+  // Public API
+  // -------------------------------------------------------------------------
+
+  const push = (event: TrafficEvent): void => {
+    const key = threadKeyOfEvent(event);
+    if (key === undefined) return; // not a routable event — drop silently.
+    const t = ensureThread(key);
+    const priorityHit = isPriorityEvent(event);
+
+    t.buffer.push(event);
+
+    const nowMs = inputs.clock.now();
+    const isFreshWindow =
+      t.debounceHandle === undefined && t.maxWaitHandle === undefined;
+
+    if (priorityHit) {
+      // Upgrade the window to priority; debounce shortens to PRIORITY_WINDOW.
+      t.priority = true;
+      armDebounce(t, PRIORITY_WINDOW);
+      // Max-wait still applies — fresh deadline only if this is a new window.
+      armMaxWait(t, nowMs, MAX_WAIT, isFreshWindow);
+      return;
+    }
+
+    // Regular path: choose the debounce by kind.
+    const debounceMs =
+      event.kind === "channel" ? WINDOW_CHANNEL : WINDOW_DIRECTED;
+    // A priority window stays priority even if a non-priority event arrives,
+    // but its debounce should not relax from PRIORITY_WINDOW to the larger
+    // WINDOW_*: that would defeat the "fast" property of the priority lane.
+    armDebounce(t, t.priority ? PRIORITY_WINDOW : debounceMs);
+    armMaxWait(t, nowMs, MAX_WAIT, isFreshWindow);
+  };
+
+  /**
+   * Drain every open window (fire each, then await the global turn chain).
+   * Used by the bridge's shutdown path and by tests.
+   */
+  const flush = async (): Promise<void> => {
+    // Snapshot — firing mutates the map.
+    const open: ThreadState[] = [];
+    for (const t of threads.values()) {
+      if (t.buffer.length > 0) open.push(t);
+    }
+    for (const t of open) {
+      fire(t);
+    }
+    // Await the tail of the turn chain so every fire's awaited body
+    // completes before we resolve.
+    const tail = chain;
+    await tail;
+  };
+
+  const canTransmit = (threadKey: string): boolean => {
+    const t = threads.get(threadKey);
+    if (t === undefined) return true;
+    // Priority bypasses refractory (PRD §5.5 — "the exception is fast").
+    if (activeTurnKey === threadKey && activeTurnPriority) return true;
+    if (t.refractoryUntil === undefined) return true;
+    return inputs.clock.now() >= t.refractoryUntil;
+  };
+
+  const currentTurnIsPriority = (): boolean => activeTurnPriority;
+
+  const noteTransmit = (threadKey: string): void => {
+    const t = threads.get(threadKey);
+    if (t === undefined) return;
+    t.transmittedThisTurn = true;
+  };
+
+  return {
+    push,
+    flush,
+    canTransmit,
+    currentTurnIsPriority,
+    threadKeyOfContext,
+    noteTransmit,
+  };
+}

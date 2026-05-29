@@ -21,7 +21,13 @@
 import { describe, expect, it } from "vitest";
 import type { TrafficEvent, TrafficKind } from "@dpup/meshcore-mcp";
 
-import { filterRelevant, isRelevant } from "../src/meshcore/filter.js";
+import {
+  createFilter,
+  filterRelevant,
+  isRelevant,
+  isRelevantWithHome,
+  isSelfBySender,
+} from "../src/meshcore/filter.js";
 
 /** Build a synthetic {@link TrafficEvent} — only the structural fields matter. */
 function evt(over: Partial<TrafficEvent> & Pick<TrafficEvent, "kind">): TrafficEvent {
@@ -150,5 +156,148 @@ describe("relevance filter — filterRelevant() batch (M1)", () => {
       evt({ kind: "channelData", channelIdx: 0 }),
     ];
     expect(filterRelevant(noise)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M5 — layer-2 self-echo: drop events whose `sender` is a hex prefix of the
+// home node's own public key (PRD §5.4, plan §7 "M5"). Covers: full-key
+// match, prefix match, no match, missing sender, mixed case.
+// ---------------------------------------------------------------------------
+
+describe("layer-2 self-echo — isSelfBySender (M5)", () => {
+  const HOME_KEY =
+    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+  it("matches the full home key as sender", () => {
+    const e = evt({
+      kind: "contact",
+      decryptVerified: true,
+      sender: HOME_KEY,
+    });
+    expect(isSelfBySender(e, HOME_KEY)).toBe(true);
+  });
+
+  it("matches a hex prefix of the home key as sender (PRD §9.2 — pubKeyPrefix)", () => {
+    const e = evt({
+      kind: "contact",
+      decryptVerified: true,
+      sender: HOME_KEY.slice(0, 12),
+    });
+    expect(isSelfBySender(e, HOME_KEY)).toBe(true);
+  });
+
+  it("matches case-insensitively (uppercase sender vs. lowercase home)", () => {
+    const e = evt({
+      kind: "contact",
+      decryptVerified: true,
+      sender: HOME_KEY.slice(0, 12).toUpperCase(),
+    });
+    expect(isSelfBySender(e, HOME_KEY)).toBe(true);
+  });
+
+  it("does NOT match an unrelated sender", () => {
+    const e = evt({
+      kind: "contact",
+      decryptVerified: true,
+      sender: "deadbeefcafe",
+    });
+    expect(isSelfBySender(e, HOME_KEY)).toBe(false);
+  });
+
+  it("does NOT match when sender is absent", () => {
+    const e = evt({
+      kind: "channel",
+      decryptVerified: true,
+      channelIdx: 0,
+    });
+    expect(isSelfBySender(e, HOME_KEY)).toBe(false);
+  });
+
+  it("does NOT match when sender is empty/whitespace", () => {
+    const e = evt({
+      kind: "contact",
+      decryptVerified: true,
+      sender: "  ",
+    });
+    expect(isSelfBySender(e, HOME_KEY)).toBe(false);
+  });
+});
+
+describe("layer-2 self-echo — isRelevantWithHome + createFilter (M5)", () => {
+  const HOME_KEY =
+    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+  const OTHER_KEY = "deadbeefcafebabe1234567890abcdef";
+
+  it("layer-1 still applies when no home key is provided", () => {
+    const out = evt({
+      kind: "contact",
+      decryptVerified: true,
+      direction: "out",
+      sender: "self",
+    });
+    expect(isRelevantWithHome(out, undefined)).toBe(false);
+  });
+
+  it("drops verified inbound contact whose sender prefix-matches home", () => {
+    const echo = evt({
+      kind: "contact",
+      decryptVerified: true,
+      direction: "in",
+      sender: HOME_KEY.slice(0, 12),
+    });
+    expect(isRelevant(echo)).toBe(true); // layer-1 passes…
+    expect(isRelevantWithHome(echo, HOME_KEY)).toBe(false); // …layer-2 drops.
+  });
+
+  it("keeps verified inbound contact from a different sender", () => {
+    const real = evt({
+      kind: "contact",
+      decryptVerified: true,
+      direction: "in",
+      sender: OTHER_KEY,
+    });
+    expect(isRelevantWithHome(real, HOME_KEY)).toBe(true);
+  });
+
+  it("layer-2 is a no-op when no home key is supplied (M1 contract)", () => {
+    const f = createFilter();
+    const real = evt({
+      kind: "contact",
+      decryptVerified: true,
+      direction: "in",
+      sender: HOME_KEY.slice(0, 12),
+    });
+    // Without a home key the prefix-match cannot fire — layer-1 keeps it.
+    expect(f.predicate(real)).toBe(true);
+  });
+
+  it("createFilter({ homePublicKey }) drops layer-2 self-echo in a batch", () => {
+    const f = createFilter({ homePublicKey: HOME_KEY });
+    const events = [
+      evt({
+        kind: "contact",
+        decryptVerified: true,
+        direction: "in",
+        sender: OTHER_KEY,
+        text: "hi",
+      }),
+      evt({
+        kind: "contact",
+        decryptVerified: true,
+        direction: "in",
+        sender: HOME_KEY.slice(0, 12),
+        text: "echo of our own send",
+      }),
+      evt({
+        kind: "channel",
+        decryptVerified: true,
+        direction: "in",
+        channelIdx: 0,
+        text: "channel chatter",
+      }),
+    ];
+    const kept = f.filter(events);
+    expect(kept.map((e) => e.text)).toEqual(["hi", "channel chatter"]);
   });
 });

@@ -87,6 +87,7 @@ import type {
   TurnOutcome,
 } from "./agent/session.js";
 import type { EventLog } from "./meshcore/eventlog.js";
+import { createFilter } from "./meshcore/filter.js";
 import { startIngestion } from "./meshcore/ingestion.js";
 import type { Ingestion } from "./meshcore/ingestion.js";
 import type { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
@@ -253,10 +254,24 @@ export interface BridgeInputs {
   onError?: (err: unknown) => void;
   /**
    * Optional injected {@link WindowSink}. M4 default: a freshly-constructed
-   * {@link trivialWindowSink} closed over `session`/`executor`. M5 will pass
-   * a real coalescer.
+   * {@link trivialWindowSink} closed over `session`/`executor`. M5 passes a
+   * real `Coalescer` — its `push`/`flush` shape is identical, and it owns
+   * the §5.4 refractory gate internally (wrapping the executor it received
+   * before dispatching it through `runTurn`). The bridge therefore does not
+   * need to know whether the sink is the trivial one or the coalescer.
    */
   sink?: WindowSink;
+  /**
+   * Optional pre-resolved home node public key (the full 64-char hex from
+   * `MeshSurvey.home.publicKey`). When supplied, the bridge constructs a
+   * {@link createFilter}-configured filter with the §5.4 layer-2 self-echo
+   * drop folded in and threads it into ingestion. When absent, the bridge
+   * attempts to read it from `mcp.surveyMesh().home.publicKey` at
+   * {@link start} time; on failure it logs through {@link onError} and falls
+   * back to the layer-1-only filter (the M4 behavior) so a startup hiccup
+   * does not block ingestion.
+   */
+  homePublicKey?: string;
 }
 
 /**
@@ -315,14 +330,39 @@ export class Bridge {
    * Wire inbound ingestion → the {@link WindowSink} → the session. Idempotent:
    * a second call is a no-op. Throws if the underlying MCP client is not
    * connected (`startIngestion` requires a live subscription).
+   *
+   * **Home-pubkey discovery (M5).** If no `homePublicKey` was supplied to
+   * the constructor, the bridge attempts to read it from
+   * `mcp.surveyMesh().home.publicKey` at start time. On success the
+   * §5.4 layer-2 self-echo drop is folded into the ingestion filter. On
+   * failure the error is routed through {@link onError} and the bridge
+   * falls back to the layer-1-only filter (the M4 behavior) so a startup
+   * hiccup does not block ingestion.
    */
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
 
+    let homePublicKey = this.inputs.homePublicKey;
+    if (homePublicKey === undefined) {
+      try {
+        const survey = await this.inputs.mcp.surveyMesh();
+        homePublicKey = survey.home.publicKey;
+      } catch (err) {
+        // Layer-2 self-echo is a defense-in-depth on top of layer-1; a
+        // failed startup survey is not fatal — log and continue with the
+        // M4 (layer-1-only) filter.
+        if (this.inputs.onError !== undefined) {
+          this.inputs.onError(err);
+        }
+      }
+    }
+    const filter = createFilter({ homePublicKey });
+
     this.ingestion = await startIngestion({
       client: this.inputs.mcp,
       clock: this.inputs.clock,
+      filter,
       // Share the same EventLog instance with the M3 tool facade
       // (`createTools({ eventLog })`) — the events the agent reads through
       // `get_recent_activity` are the same events the bridge's trigger sees.
@@ -452,10 +492,11 @@ export function buildContextFromEvent(event: TrafficEvent): TurnContext {
 }
 
 /**
- * Render the `userMessage` text the bridge delivers to the session. PRD §5.2
- * (provenance tags): a single header line of structured tags, then the
- * decoded text on the next line. Compact, stable, agent-friendly — and the
- * tag prefix is cache-stable across turns (PRD §13 cost lever #3).
+ * Render the `userMessage` text for a **single** event the bridge delivers
+ * to the session. PRD §5.2 (provenance tags): a single header line of
+ * structured tags, then the decoded text on the next line. Compact, stable,
+ * agent-friendly — and the tag prefix is cache-stable across turns (PRD §13
+ * cost lever #3).
  *
  * Two example outputs the bridge actually emits (verbatim from a sim run):
  *
@@ -485,4 +526,30 @@ export function formatUserMessage(event: TrafficEvent): string {
   const header = tags.join(" ");
   const body = event.text ?? "";
   return body === "" ? header : `${header}\n${body}`;
+}
+
+/**
+ * Render a **coalesced window** (one or more events) as a single
+ * userMessage. M5 PRD §5.2: each message tagged with its provenance, and
+ * the agent is told upfront that messages may not be in arrival order
+ * (`window` count header).
+ *
+ * For a single-event window the output is identical to
+ * {@link formatUserMessage} (so single-event windows look the same as M4's
+ * trivial sink output, keeping the prompt cache warm for the common case).
+ * Multi-event windows prepend a one-line `window events=N` header so the
+ * agent knows it's looking at a coalesced burst.
+ */
+export function formatUserMessageWindow(
+  events: readonly TrafficEvent[],
+): string {
+  if (events.length === 1) {
+    const only = events[0];
+    if (only !== undefined) return formatUserMessage(only);
+  }
+  const parts: string[] = [`window events=${events.length}`];
+  for (const e of events) {
+    parts.push(formatUserMessage(e));
+  }
+  return parts.join("\n---\n");
 }
