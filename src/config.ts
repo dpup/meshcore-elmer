@@ -1,0 +1,274 @@
+/**
+ * Configuration — env vars → a validated, typed {@link ElmerConfig} (PRD §9.1).
+ *
+ * meshcore-elmer is the **policy / conversation bridge** (PRD §1, §3): it owns no
+ * devices and hosts no model. This module reads the bridge's own environment,
+ * validates it with Zod, and fails fast with a **legible, actionable**
+ * {@link ConfigError} — naming the bad var and what was expected — so a
+ * mis-wired launcher gets a usable message, not a stack trace. It mirrors the
+ * sibling `@dpup/meshcore-mcp`'s `loadConfig` / `ConfigError` contract.
+ *
+ * What it produces feeds two seams:
+ * - **the agent above** — `anthropicApiKey`, the `agentId`/`environmentId`/
+ *   `sessionId` bootstrap ids, and the `model` default (M2+); and
+ * - **the device layer below** — `mcp.{command,args,env}`, the launch spec for
+ *   the `meshcore-mcp` subprocess the {@link ElmerConfig} hands the MCP client.
+ *
+ * Note the credential boundary (PRD §8.4, plan §5): node passwords and channel
+ * secrets are **`meshcore-mcp`'s**, carried opaquely through `mcp.env`. The
+ * bridge passes them through; it never reads them. The `adminChannel` is named
+ * here and resolved to a numeric `channelIdx` at startup (a later milestone);
+ * `adminPolicy` is the static per-node tier→authority table (§8.6). Both are
+ * parsed and shape-checked now but only consumed from M8.
+ *
+ * The only ambient input is `process.env`; {@link loadConfig} takes the
+ * environment as an argument (default `process.env`) so its validation is
+ * unit-testable with a synthetic env, never the real one.
+ */
+
+import { z } from "zod";
+
+import type { RiskTier } from "@dpup/meshcore-mcp";
+
+/** The default agent model (PRD §6). */
+const DEFAULT_MODEL = "claude-sonnet-4-6";
+
+/**
+ * A required-authority level for an admin command tier (PRD §9.1, §8.6). The
+ * turn's authority must meet or exceed the tier's requirement; `never` always
+ * rejects. The `+` form additionally routes through the confirmation flow (§4.3).
+ */
+export type Authority = "autonomous" | "operator" | "operator+confirm" | "never";
+
+/**
+ * The validated bridge configuration (PRD §9.1).
+ *
+ * Some fields are unused until later milestones (the agent ids land at M2, the
+ * `adminChannel`/`adminPolicy` gate at M8) — but the **shape is pinned now** so
+ * those milestones build against a stable surface rather than reshaping config.
+ */
+export interface ElmerConfig {
+  /** The Anthropic API key the bridge uses to drive the Managed Agents session. */
+  anthropicApiKey: string;
+  /** The agent id from bootstrap; persisted externally, absent on first run. */
+  agentId?: string;
+  /** The environment id from bootstrap; persisted externally, absent on first run. */
+  environmentId?: string;
+  /** The long-lived session id; persisted so a restart reattaches (PRD §10). */
+  sessionId?: string;
+  /** The agent model (PRD §6). Defaults to {@link DEFAULT_MODEL}. */
+  model: string;
+
+  /**
+   * The `meshcore-mcp` subprocess launch spec — how the bridge starts the device
+   * layer (PRD §3, §9.1). `command`/`args` spawn the binary; `env` carries the
+   * device transport (`MESHCORE_HOST`/`MESHCORE_PORT`) and the credential/channel
+   * secrets `meshcore-mcp` owns. The bridge passes `env` through opaquely; it
+   * never reads node passwords or channel keys (PRD §8.4).
+   */
+  mcp: { command: string; args: string[]; env: Record<string, string> };
+
+  /**
+   * The sole channel admin commands are honored from (PRD §8). Named here (by
+   * channel name, or `"#<index>"`); resolved to a numeric `channelIdx` at startup
+   * via `meshcore://channels` (M8). Fails closed if unresolved.
+   */
+  adminChannel: string;
+
+  /**
+   * The static admin-node allowlist and per-node tier→authority policy (PRD
+   * §8.6). An unspecified tier is treated as `never` (fail closed); never
+   * inferred from mesh traffic.
+   */
+  adminPolicy: Record<string, Partial<Record<RiskTier, Authority>>>;
+}
+
+/**
+ * Thrown by {@link loadConfig} when the environment is invalid or incomplete.
+ * Its `message` is the actionable diagnostic — the entrypoint prints it to
+ * **stderr** and exits non-zero; it never lets a raw Zod error escape. Mirrors
+ * the sibling `@dpup/meshcore-mcp`'s `ConfigError`.
+ */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+/** The set of `RiskTier` keys an `adminPolicy` entry may map (PRD §8.5). */
+const RISK_TIERS = [
+  "read",
+  "benign",
+  "config",
+  "sensitive",
+  "destructive",
+] as const;
+
+/** The required-authority values an `adminPolicy` entry may name (PRD §8.6). */
+const AUTHORITIES = [
+  "autonomous",
+  "operator",
+  "operator+confirm",
+  "never",
+] as const;
+
+/**
+ * Zod schema for the per-node admin policy table (§8.6): node id/name → a map of
+ * `RiskTier` → {@link Authority}. `z.record` over an enum key already treats
+ * every key as optional, so an entry may specify only the tiers it cares about
+ * (the rest fall through to the fail-closed `never` default at the §8.4 gate).
+ */
+const adminPolicySchema = z.record(
+  z.string(),
+  z.record(z.enum(RISK_TIERS), z.enum(AUTHORITIES)),
+);
+
+/** Read a var, treating an empty/whitespace-only string as absent. */
+function readVar(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const raw = env[key];
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Parse `ELMER_MCP_ARGS` — a JSON array of strings, the argv handed to the
+ * `meshcore-mcp` binary. Absent ⇒ `[]`.
+ */
+function parseMcpArgs(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(
+      `ELMER_MCP_ARGS must be valid JSON (an array of string args): ${detail}.`,
+    );
+  }
+  const result = z.array(z.string()).safeParse(parsed);
+  if (!result.success) {
+    throw new ConfigError("ELMER_MCP_ARGS must be a JSON array of strings.");
+  }
+  return result.data;
+}
+
+/**
+ * Parse `ELMER_MCP_ENV` — a JSON object of string→string, the environment handed
+ * to the `meshcore-mcp` subprocess (the device transport + the secrets the device
+ * layer owns; PRD §8.4). Absent ⇒ `{}`.
+ */
+function parseMcpEnv(raw: string | undefined): Record<string, string> {
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(
+      `ELMER_MCP_ENV must be valid JSON (an object of string→string): ${detail}.`,
+    );
+  }
+  const result = z.record(z.string(), z.string()).safeParse(parsed);
+  if (!result.success) {
+    throw new ConfigError(
+      "ELMER_MCP_ENV must be a JSON object mapping string env-var name → string value.",
+    );
+  }
+  return result.data;
+}
+
+/**
+ * Parse `ELMER_ADMIN_POLICY` — a JSON object mapping node id/name → a partial
+ * map of `RiskTier` → {@link Authority} (PRD §8.6). Absent ⇒ `{}` (no
+ * allowlisted node; every state-changing admin call fails closed). Unknown tiers
+ * or authorities are rejected with a legible message.
+ */
+function parseAdminPolicy(
+  raw: string | undefined,
+): Record<string, Partial<Record<RiskTier, Authority>>> {
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(
+      `ELMER_ADMIN_POLICY must be valid JSON (an object of node → tier → authority): ${detail}.`,
+    );
+  }
+  const result = adminPolicySchema.safeParse(parsed);
+  if (!result.success) {
+    throw new ConfigError(
+      "ELMER_ADMIN_POLICY must map node id/name → an object of RiskTier " +
+        `(${RISK_TIERS.join(" | ")}) → Authority (${AUTHORITIES.join(" | ")}).`,
+    );
+  }
+  return result.data;
+}
+
+/**
+ * Read and validate the bridge configuration from `env` (default `process.env`).
+ *
+ * **Required:**
+ * - `ANTHROPIC_API_KEY` — the key the bridge uses to drive the session.
+ * - `ELMER_MCP_COMMAND` — the `meshcore-mcp` binary to spawn (e.g.
+ *   `"meshcore-mcp"` or `"node"`).
+ * - `ELMER_ADMIN_CHANNEL` — the name (or `"#<index>"`) of the admin channel (§8).
+ *
+ * **Optional:**
+ * - `ELMER_MCP_ARGS` (JSON string array), `ELMER_MCP_ENV` (JSON string→string) —
+ *   the subprocess argv/env, carrying the device transport + the secrets
+ *   `meshcore-mcp` owns (PRD §8.4); default `[]` / `{}`.
+ * - `ELMER_MODEL` — the agent model; default `"claude-sonnet-4-6"`.
+ * - `ELMER_AGENT_ID`, `ELMER_ENVIRONMENT_ID`, `ELMER_SESSION_ID` — bootstrap ids,
+ *   absent on first run (M2).
+ * - `ELMER_ADMIN_POLICY` (JSON) — the per-node tier→authority table (§8.6);
+ *   default `{}`.
+ *
+ * @throws {ConfigError} On any invalid/missing config, with an actionable
+ *   message naming the offending var.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
+  const anthropicApiKey = readVar(env, "ANTHROPIC_API_KEY");
+  if (anthropicApiKey === undefined) {
+    throw new ConfigError(
+      "ANTHROPIC_API_KEY is required — the bridge uses it to drive the Managed Agents session.",
+    );
+  }
+
+  const command = readVar(env, "ELMER_MCP_COMMAND");
+  if (command === undefined) {
+    throw new ConfigError(
+      "ELMER_MCP_COMMAND is required — the meshcore-mcp binary the bridge spawns " +
+        "as the device layer (e.g. \"meshcore-mcp\"). Its argv/env come from " +
+        "ELMER_MCP_ARGS / ELMER_MCP_ENV.",
+    );
+  }
+
+  const adminChannel = readVar(env, "ELMER_ADMIN_CHANNEL");
+  if (adminChannel === undefined) {
+    throw new ConfigError(
+      "ELMER_ADMIN_CHANNEL is required — the name (or \"#<index>\") of the sole " +
+        "channel admin commands are honored from (PRD §8). Resolved to a numeric " +
+        "channelIdx at startup.",
+    );
+  }
+
+  const args = parseMcpArgs(readVar(env, "ELMER_MCP_ARGS"));
+  const mcpEnv = parseMcpEnv(readVar(env, "ELMER_MCP_ENV"));
+  const adminPolicy = parseAdminPolicy(readVar(env, "ELMER_ADMIN_POLICY"));
+  const model = readVar(env, "ELMER_MODEL") ?? DEFAULT_MODEL;
+
+  return {
+    anthropicApiKey,
+    agentId: readVar(env, "ELMER_AGENT_ID"),
+    environmentId: readVar(env, "ELMER_ENVIRONMENT_ID"),
+    sessionId: readVar(env, "ELMER_SESSION_ID"),
+    model,
+    mcp: { command, args, env: mcpEnv },
+    adminChannel,
+    adminPolicy,
+  };
+}

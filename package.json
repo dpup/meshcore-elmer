@@ -1,0 +1,50 @@
+{
+  "name": "meshcore-elmer",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The policy and conversation bridge between a MeshCore radio network (via @dpup/meshcore-mcp) and a Claude Managed Agents session.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Dan Pupius",
+  "engines": {
+    "node": ">=20",
+    "bun": ">=1.2.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "tsc -p tsconfig.build.json",
+    "clean": "rm -rf dist",
+    "lint": "eslint .",
+    "dev": "bun src/index.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.100.1",
+    "@dpup/meshcore-mcp": "0.1.1",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@dpup/meshcore-sim": "^0.2.0",
+    "@dpup/meshcore-ts": "^0.1.1",
+    "@eslint/js": "^9.0.0",
+    "@liamcottle/meshcore.js": "^1.13.0",
+    "@types/node": "^22.0.0",
+    "eslint": "^9.0.0",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^2.1.0"
+  }
+}
