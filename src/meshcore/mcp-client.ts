@@ -17,24 +17,75 @@
  *   `StdioClientTransport`. The device transport + secrets ride in `mcp.env`
  *   (PRD §8.4); the bridge never reads them.
  *
- * **M0 scope.** Only what M0 needs and tests: {@link connect}, {@link close},
- * {@link surveyMesh}, {@link getNodeHealth}. The live-traffic subscribe +
- * notify-then-pull ingestion (M1), `sendMessage` / `admin` (M3+) are deliberately
- * **not** pre-stubbed — they are added in their milestone against this same
- * connected client. The shape below (one injected `Transport`, one `Client`)
- * leaves room for them: M1 adds `setNotificationHandler` + `subscribeResource` +
- * a `getRecentTraffic(since)` pull, M3 adds `sendMessage` / `admin` tool calls.
+ * **M0 → M1 scope.** M0 added {@link connect}, {@link close}, {@link surveyMesh},
+ * {@link getNodeHealth}. **M1 adds inbound ingestion** against this same connected
+ * client (PRD §4.1, plan §7 "M1"): {@link getRecentTraffic} (the pull half) and
+ * {@link subscribeTraffic} (the live-traffic subscription primitive — subscribe +
+ * notify-then-pull + dedupe-by-`id`). `sendMessage` / `admin` (M3+) remain
+ * deliberately un-stubbed and are added in their milestone.
+ *
+ * **The notify-then-pull contract** (PRD §4.1, plan §2 — verified, not assumed).
+ * `meshcore://traffic/live` is subscribable but **notify-then-pull**: a new event
+ * fires one `notifications/resources/updated` carrying **only the uri**, never the
+ * payload. So {@link subscribeTraffic} sets a `ResourceUpdatedNotificationSchema`
+ * handler, subscribes the resource, and on each notification pulls the new events
+ * via {@link getRecentTraffic} and **dedupes by the monotonic `id`** (`"evt-N"`),
+ * emitting only genuinely-new events to the caller's callback. The cursor is the
+ * highest `at` seen so far; pulling with `at >= cursor` re-includes same-instant
+ * events, and dedupe-by-`id` makes that overlap harmless — robust under either
+ * clock (the resource read alone returns only ~100 events, so the tool with a
+ * cursor is the reliable incremental path).
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { MeshSurvey, NodeHealth } from "@dpup/meshcore-mcp";
+import type { MeshSurvey, NodeHealth, TrafficEvent } from "@dpup/meshcore-mcp";
 
 /** The MCP client identity advertised to the `meshcore-mcp` server. */
 const CLIENT_NAME = "meshcore-elmer";
 /** The MCP client protocol version advertised to the server. */
 const CLIENT_VERSION = "0.0.0";
+
+/**
+ * The canonical uri of `meshcore-mcp`'s subscribable live-traffic resource (PRD
+ * §4.1). Re-declared here as the one wire string this client needs rather than
+ * importing the server-side constant — the bridge speaks to the server only over
+ * the wire, by uri.
+ */
+const TRAFFIC_LIVE_URI = "meshcore://traffic/live";
+
+/**
+ * The structured output of `meshcore-mcp`'s `get_recent_traffic` tool: the
+ * windowed events plus their count. Shaped to the server's `outputSchema`; the
+ * bridge reads `events` and ignores `count` (it has the array).
+ */
+interface RecentTrafficOutput {
+  /** The buffered {@link TrafficEvent}s in the window, oldest→newest. */
+  events: TrafficEvent[];
+  /** The number of events returned — `events.length`. */
+  count: number;
+}
+
+/**
+ * A callback invoked with each batch of genuinely-new {@link TrafficEvent}s the
+ * live subscription pulls (already deduped by `id`, in arrival order). The
+ * ingestion coordinator passes one of these to {@link MeshcoreMcpClient.subscribeTraffic};
+ * exceptions it throws are surfaced through the {@link TrafficSubscription}'s
+ * error hook rather than crashing the notification handler.
+ */
+export type TrafficListener = (events: TrafficEvent[]) => void | Promise<void>;
+
+/** A live-traffic subscription handle returned by {@link MeshcoreMcpClient.subscribeTraffic}. */
+export interface TrafficSubscription {
+  /**
+   * Unsubscribe and detach the notification handler. Idempotent; safe to call on
+   * shutdown. After this resolves the {@link TrafficListener} is never called
+   * again.
+   */
+  close(): Promise<void>;
+}
 
 /**
  * The `meshcore-mcp` subprocess launch spec — the structural subset of
@@ -64,6 +115,22 @@ export class MeshcoreMcpClient {
   private readonly transport: Transport;
   /** Guard against double-connect / use-before-connect. */
   private connected = false;
+  /**
+   * The live-subscription pull cursor: the highest `at` stamp seen so far. The
+   * next pull asks for `at >= cursor` so same-instant events are re-included and
+   * the dedupe-by-`id` set drops the overlap (§4.1). `undefined` before the first
+   * notification ⇒ the seeding pull windows to "now" with the full buffer.
+   */
+  private trafficCursor: number | undefined;
+  /** Ids already emitted to the live-traffic listener — the dedupe set (§4.1). */
+  private readonly seenTrafficIds = new Set<string>();
+  /**
+   * Serializes the notify-driven pulls: notifications can arrive faster than a
+   * pull resolves, and overlapping pulls would race the cursor/dedupe state.
+   * Each notification chains onto this promise so pulls run one-at-a-time, in
+   * order, without dropping a notification.
+   */
+  private trafficPump: Promise<void> = Promise.resolve();
 
   /**
    * @param transport - The MCP transport to connect over. Tests pass an
@@ -125,6 +192,164 @@ export class MeshcoreMcpClient {
   async getNodeHealth(node?: string): Promise<NodeHealth> {
     const args = node === undefined ? {} : { node };
     return this.callStructured<NodeHealth>("get_node_health", args);
+  }
+
+  /**
+   * `get_recent_traffic` — the **pull** half of live ingestion (PRD §4.1). Drains
+   * `meshcore-mcp`'s recent-traffic buffer, optionally windowed by `since`, and
+   * returns the {@link TrafficEvent}s from the tool's structured output, in
+   * arrival order (oldest→newest).
+   *
+   * `since` is an injected-clock threshold (PRD §4.1, plan §2). Pass:
+   * - a **number** — an absolute clock-ms threshold (`at >= since`); this is the
+   *   form the cursor uses, and the form the sim's virtual clock needs (an
+   *   absolute wall-clock instant would window out everything under `SimClock`);
+   * - a **relative duration** string (`"10m"`, `"1h"`) — "within the last X",
+   *   resolved against the server's injected clock; the portable form; or
+   * - **omit** for every buffered event.
+   */
+  async getRecentTraffic(since?: number | string): Promise<TrafficEvent[]> {
+    const args = since === undefined ? {} : { since };
+    const out = await this.callStructured<RecentTrafficOutput>(
+      "get_recent_traffic",
+      args,
+    );
+    return out.events;
+  }
+
+  /**
+   * Fold one pulled batch into the cursor/dedupe state, returning only the
+   * genuinely-new events — the shared core of the seeding pull and every
+   * notify-driven pull.
+   *
+   * Always advances {@link trafficCursor} to the highest `at` seen and marks
+   * every event's `id` {@link seenTrafficIds}-seen. The returned array is the
+   * subset whose `id` was *not* already seen, in arrival order. Whether those
+   * fresh events are emitted to the listener is the caller's decision: the seed
+   * folds without emitting (suppressing the startup backlog), while the initial
+   * and notify-driven pulls emit them.
+   *
+   * Classification is therefore decided here, exactly once per `id`, and does
+   * not depend on the order two concurrent pulls happen to resolve in — the
+   * dedupe set is the single arbiter (§4.1).
+   */
+  private foldTraffic(events: TrafficEvent[]): TrafficEvent[] {
+    const fresh: TrafficEvent[] = [];
+    for (const evt of events) {
+      if (evt.at > (this.trafficCursor ?? -Infinity)) {
+        this.trafficCursor = evt.at;
+      }
+      if (this.seenTrafficIds.has(evt.id)) continue;
+      this.seenTrafficIds.add(evt.id);
+      fresh.push(evt);
+    }
+    return fresh;
+  }
+
+  /**
+   * Subscribe to `meshcore://traffic/live` and drive **notify-then-pull** ingestion
+   * (PRD §4.1, plan §7 "M1"). Sets a `ResourceUpdatedNotificationSchema` handler,
+   * subscribes the resource, then on each `notifications/resources/updated` (which
+   * carries only the uri) pulls the new events via {@link getRecentTraffic},
+   * **dedupes by `id`**, advances the pull cursor, and hands only the
+   * genuinely-new events to `listener` — in arrival order.
+   *
+   * A **seeding pull runs before the resource is subscribed** so the cursor
+   * starts from the current buffer tail and pre-existing events are folded in as
+   * "seen" but never replayed as "new" (PRD §4.1 "A startup read seeds the
+   * cursor"). Ordering the seed first is load-bearing: the server only pushes
+   * `resources/updated` *after* a subscription exists (`traffic-live` resource),
+   * so before {@link Client.subscribeResource} resolves no notification can fire
+   * and the seed cannot race a notify-driven pull. An event pushed in the narrow
+   * seed→subscribe gap fires no notification, so right after subscribing we
+   * enqueue **one initial pull** onto the pump to capture it; from then on every
+   * emit — the initial pull and each notify-driven pull — is serialized on the
+   * pump and deduped by `id`, so each event is classified exactly once: backlog
+   * suppressed, post-subscribe events emitted once, none lost or doubled.
+   *
+   * Listener exceptions and pull failures are routed to `onError` (if given) and
+   * otherwise swallowed, so one bad pull never tears down the notification
+   * handler — the next notification re-pulls and the dedupe set fills any gap.
+   *
+   * @param listener - Invoked with each batch of new {@link TrafficEvent}s.
+   * @param onError - Optional hook for pull/listener failures.
+   * @param pull - Internal seam: the function used to fetch the recent-traffic
+   *   window (seed and notify-driven pulls alike). Defaults to
+   *   {@link getRecentTraffic}; tests inject a controllable pull to exercise the
+   *   subscribe-window ordering deterministically. Not part of the public
+   *   contract.
+   * @returns A {@link TrafficSubscription}; call `close()` to unsubscribe.
+   */
+  async subscribeTraffic(
+    listener: TrafficListener,
+    onError?: (err: unknown) => void,
+    pull: (since?: number) => Promise<TrafficEvent[]> = (since) =>
+      this.getRecentTraffic(since),
+  ): Promise<TrafficSubscription> {
+    if (!this.connected) {
+      throw new Error(
+        "meshcore-mcp client is not connected — call connect() before subscribeTraffic().",
+      );
+    }
+
+    /** Pull, dedupe, advance the cursor, and emit only the new events. */
+    const pullAndEmit = async (): Promise<void> => {
+      const fresh = this.foldTraffic(await pull(this.trafficCursor));
+      if (fresh.length > 0) await listener(fresh);
+    };
+
+    /** Chain a pull onto the serializing pump, isolating its failures. */
+    const enqueuePull = (): void => {
+      this.trafficPump = this.trafficPump
+        .then(pullAndEmit)
+        .catch((err: unknown) => {
+          if (onError !== undefined) onError(err);
+        });
+    };
+
+    // Seed the cursor from the current buffer tail BEFORE subscribing, so the
+    // seed cannot race a notify-driven pull: the server fires no
+    // resources/updated until a subscription exists, so no notification (hence
+    // no enqueued pull) is possible yet. Folding marks the existing backlog seen
+    // and advances the cursor without emitting — the startup backlog is not
+    // replayed to the listener.
+    try {
+      this.foldTraffic(await pull());
+    } catch (err) {
+      if (onError !== undefined) onError(err);
+    }
+
+    // notify-then-pull: the notification carries only the uri; re-pull on each.
+    this.client.setNotificationHandler(
+      ResourceUpdatedNotificationSchema,
+      (notification) => {
+        if (notification.params.uri === TRAFFIC_LIVE_URI) enqueuePull();
+      },
+    );
+
+    await this.client.subscribeResource({ uri: TRAFFIC_LIVE_URI });
+
+    // An event pushed in the seed→subscribe gap fired no notification (nothing
+    // was subscribed yet), so enqueue one initial pull to capture it. It runs on
+    // the same pump as every notify-driven pull, deduped by `id`, so a backlog
+    // event is never re-emitted and a gap/post-subscribe event is emitted once.
+    enqueuePull();
+
+    let closed = false;
+    return {
+      close: async (): Promise<void> => {
+        if (closed) return;
+        closed = true;
+        this.client.removeNotificationHandler(
+          ResourceUpdatedNotificationSchema.shape.method.value,
+        );
+        // Let any in-flight pump settle so the listener is quiescent on return.
+        await this.trafficPump.catch(() => undefined);
+        if (this.connected) {
+          await this.client.unsubscribeResource({ uri: TRAFFIC_LIVE_URI });
+        }
+      },
+    };
   }
 
   /**
