@@ -91,6 +91,7 @@ import { createFilter } from "./meshcore/filter.js";
 import { startIngestion } from "./meshcore/ingestion.js";
 import type { Ingestion } from "./meshcore/ingestion.js";
 import type { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
+import type { Supervisor } from "./supervisor.js";
 
 /**
  * The window/turn-trigger seam (PRD §5; plan §7 "M4").
@@ -272,6 +273,15 @@ export interface BridgeInputs {
    * does not block ingestion.
    */
   homePublicKey?: string;
+  /**
+   * Optional M6 supervisor — the scheduled-check driver (PRD §4.2). When
+   * supplied, {@link Bridge.start} calls `supervisor.start()` after
+   * ingestion is up, and {@link Bridge.stop} calls `supervisor.stop()`
+   * **before** draining the sink. Omitted in tests that exercise only the
+   * inbound spine (the M4 bridge tests, the M5 coalescer harness); supplied
+   * by the production entrypoint and the M6 supervisor tests.
+   */
+  supervisor?: Supervisor;
 }
 
 /**
@@ -381,6 +391,19 @@ export class Bridge {
         }
       },
     });
+
+    // M6: arm the scheduled-check cadence **after** ingestion is up. A
+    // pre-ingestion tick would have nothing in the event log for the agent
+    // to review, and ordering start() ⇒ supervisor.start() keeps the inbound
+    // and outbound axes' boot sequence symmetric (ingestion subscribes
+    // first; the supervisor arms its timer after).
+    if (this.inputs.supervisor !== undefined) {
+      try {
+        this.inputs.supervisor.start();
+      } catch (err) {
+        if (this.inputs.onError !== undefined) this.inputs.onError(err);
+      }
+    }
   }
 
   /**
@@ -393,6 +416,19 @@ export class Bridge {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+
+    // M6: cancel the scheduled-check cadence **before** draining the sink so
+    // a tick cannot dispatch a new autonomous turn onto the chain we are
+    // about to flush. An in-flight autonomous turn already on the chain is
+    // not interrupted — it resolves through `sink.flush()` along with any
+    // coalesced window's turn.
+    if (this.inputs.supervisor !== undefined) {
+      try {
+        this.inputs.supervisor.stop();
+      } catch (err) {
+        if (this.inputs.onError !== undefined) this.inputs.onError(err);
+      }
+    }
 
     if (this.ingestion !== undefined) {
       await this.ingestion.stop();

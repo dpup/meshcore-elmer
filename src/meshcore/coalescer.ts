@@ -195,6 +195,30 @@ export interface Coalescer extends WindowSink {
    * the timing. Kept on the coalescer to keep refractory state in one place.
    */
   noteTransmit(threadKey: string): void;
+  /**
+   * Dispatch one **autonomous** turn (PRD §4.2; plan §7 "M6") onto the
+   * coalescer's internal turn-serialization chain. The M6 supervisor calls
+   * this on each tick; chaining onto the same `Promise<void>` the coalesced
+   * windows use is the load-bearing property that preserves the §10
+   * one-long-lived-session, no-concurrent-runTurn invariant — the
+   * autonomous turn waits for whatever coalesced window's turn is in flight,
+   * and any coalesced window pushed after the dispatch waits for the
+   * autonomous one in turn.
+   *
+   * - The `TurnContext` is `{ kind: "autonomous" }` — no `channelIdx`, no
+   *   `contactKey`. The §8 admin gate reads this as autonomous authority.
+   * - No thread buffer, no debounce, no max-wait, no refractory mutation.
+   *   Refractory is per-thread; an autonomous turn has no thread key so
+   *   `canTransmit(undefined)` allows `send_mesh_message` through the
+   *   wrappedExecutor seam unchanged.
+   * - Errors from `session.runTurn` are routed through the coalescer's
+   *   `onError` (the same hook a coalesced window's errors flow through).
+   *
+   * Resolves when the autonomous turn (and any prior queued turn it waited
+   * for) has fully resolved — so a caller can `await` quiescence with the
+   * same semantics as {@link Coalescer.flush}.
+   */
+  runAutonomousTurn(userMessage: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -581,6 +605,40 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     t.transmittedThisTurn = true;
   };
 
+  /**
+   * Dispatch one autonomous turn (PRD §4.2; plan §7 "M6") onto the same
+   * turn-serialization chain coalesced windows use. This is the M6 seam:
+   * the supervisor calls this on each tick; the coalescer keeps every
+   * `runTurn` against the single long-lived session serialized through one
+   * promise (PRD §10), with no second chain anywhere in `src/`.
+   *
+   * Implementation notes:
+   * - `ctx` is `{ kind: "autonomous" }` — the §8 admin gate keys on this.
+   * - The wrappedExecutor still applies: a `send_mesh_message` from an
+   *   autonomous turn flows through the same refractory seam, with
+   *   `threadKey === undefined` ⇒ `canTransmit` short-circuit returns
+   *   `true` and the executor passes through. (There is no per-thread
+   *   refractory to honor on an autonomous turn — the airtime gate is the
+   *   coalescer's per-coalesced-window cooldown, not the autonomous
+   *   cadence's.)
+   * - `activeTurnKey` is left undefined and `activeTurnPriority` is `false`
+   *   so neither `canTransmit` nor `currentTurnIsPriority` reports stale
+   *   state for any unrelated thread query during the autonomous turn.
+   * - Errors from `session.runTurn` are routed through `inputs.onError`
+   *   (matching coalesced-window behavior) so the chain never breaks.
+   */
+  const runAutonomousTurn = (userMessage: string): Promise<void> => {
+    const ctx: TurnContext = { kind: "autonomous" };
+    chain = chain.then(async () => {
+      try {
+        await inputs.session.runTurn(userMessage, ctx, wrappedExecutor);
+      } catch (err) {
+        if (inputs.onError !== undefined) inputs.onError(err);
+      }
+    });
+    return chain;
+  };
+
   return {
     push,
     flush,
@@ -588,5 +646,6 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     currentTurnIsPriority,
     threadKeyOfContext,
     noteTransmit,
+    runAutonomousTurn,
   };
 }

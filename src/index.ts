@@ -59,6 +59,7 @@ import { ConfigError, loadConfig } from "./config.js";
 import { createCoalescer } from "./meshcore/coalescer.js";
 import { EventLog } from "./meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
+import { createSupervisor } from "./supervisor.js";
 
 /** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
 function logInfo(message: string): void {
@@ -200,6 +201,21 @@ export async function main(): Promise<BootHandles> {
     tunables: { priorityKeywords },
   });
 
+  // M6: construct the scheduled-check supervisor — periodic autonomous
+  // turns (PRD §4.2). Cadence comes from config (`ELMER_SUPERVISOR_INTERVAL_MS`,
+  // default 15 minutes). The supervisor dispatches through
+  // `coalescer.runAutonomousTurn`, so its turns serialize against any
+  // coalesced window's turn on the coalescer's single internal chain — no
+  // second turn chain anywhere in src/ (PRD §10).
+  const supervisor = createSupervisor({
+    coalescer,
+    clock,
+    intervalMs: config.supervisor.intervalMs,
+    onError: (err) => {
+      logError("supervisor turn error", err);
+    },
+  });
+
   // Build the bridge and start the inbound spine.
   const bridge = new Bridge({
     mcp,
@@ -208,6 +224,7 @@ export async function main(): Promise<BootHandles> {
     executor,
     clock,
     sink: coalescer,
+    supervisor,
     onError: (err) => {
       // Failing turns / ingestion pulls must not tear the bridge down (PRD §3).
       logError("bridge error (turn or ingestion)", err);

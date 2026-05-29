@@ -30,6 +30,8 @@ import { z } from "zod";
 
 import type { RiskTier } from "@dpup/meshcore-mcp";
 
+import { SUPERVISOR_INTERVAL_DEFAULT_MS } from "./supervisor.js";
+
 /** The default agent model (PRD §6). */
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 
@@ -81,6 +83,17 @@ export interface ElmerConfig {
    * inferred from mesh traffic.
    */
   adminPolicy: Record<string, Partial<Record<RiskTier, Authority>>>;
+
+  /**
+   * The M6 supervisor cadence (PRD §4.2). `intervalMs` is the period in
+   * injected-clock milliseconds between scheduled autonomous turns; default
+   * is {@link SUPERVISOR_INTERVAL_DEFAULT_MS} (15 minutes — PRD §4.2's
+   * "every 15 minutes"). Tuned via `ELMER_SUPERVISOR_INTERVAL_MS` (a
+   * positive integer); the env var is validated at load time and a malformed
+   * value fails the bridge fast with a legible message rather than starting
+   * with a quietly wrong cadence.
+   */
+  supervisor: { intervalMs: number };
 }
 
 /**
@@ -209,6 +222,25 @@ function parseAdminPolicy(
 }
 
 /**
+ * Parse `ELMER_SUPERVISOR_INTERVAL_MS` — a positive integer of milliseconds,
+ * the M6 supervisor cadence (PRD §4.2). Absent ⇒
+ * {@link SUPERVISOR_INTERVAL_DEFAULT_MS}. A non-integer, non-positive, or
+ * non-finite value throws with a legible message — failing fast at boot
+ * rather than running with a quietly wrong cadence.
+ */
+function parseSupervisorIntervalMs(raw: string | undefined): number {
+  if (raw === undefined) return SUPERVISOR_INTERVAL_DEFAULT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(
+      "ELMER_SUPERVISOR_INTERVAL_MS must be a positive integer of milliseconds " +
+        `(the supervisor's scheduled-check cadence — PRD §4.2). Got "${raw}".`,
+    );
+  }
+  return parsed;
+}
+
+/**
  * Read and validate the bridge configuration from `env` (default `process.env`).
  *
  * **Required:**
@@ -226,6 +258,8 @@ function parseAdminPolicy(
  *   absent on first run (M2).
  * - `ELMER_ADMIN_POLICY` (JSON) — the per-node tier→authority table (§8.6);
  *   default `{}`.
+ * - `ELMER_SUPERVISOR_INTERVAL_MS` — the M6 scheduled-check cadence in ms
+ *   (PRD §4.2); default {@link SUPERVISOR_INTERVAL_DEFAULT_MS} (15 minutes).
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -260,6 +294,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
   const mcpEnv = parseMcpEnv(readVar(env, "ELMER_MCP_ENV"));
   const adminPolicy = parseAdminPolicy(readVar(env, "ELMER_ADMIN_POLICY"));
   const model = readVar(env, "ELMER_MODEL") ?? DEFAULT_MODEL;
+  const supervisorIntervalMs = parseSupervisorIntervalMs(
+    readVar(env, "ELMER_SUPERVISOR_INTERVAL_MS"),
+  );
 
   return {
     anthropicApiKey,
@@ -270,5 +307,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     mcp: { command, args, env: mcpEnv },
     adminChannel,
     adminPolicy,
+    supervisor: { intervalMs: supervisorIntervalMs },
   };
 }
