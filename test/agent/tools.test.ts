@@ -1,0 +1,201 @@
+/**
+ * M3 headline acceptance test — the custom tool facade end-to-end (plan §7 "M3
+ * — Done when"; PRD §7).
+ *
+ * Wires the **real** bridge code under test (the M0/M1 MCP client, the M1 event
+ * log, the M3 tool facade, the M2 {@link FakeAgentSession}) over a sim-backed
+ * `meshcore-mcp` server, then drives one scripted turn through it and asserts
+ * on observable downstream effects:
+ *
+ * 1. the executor was invoked for each scripted tool in order, with the right
+ *    {@link TurnContext};
+ * 2. `get_node_status`'s {@link ToolResult.content} summarizes the home node
+ *    using a real device field (the node name);
+ * 3. `send_mesh_message` actually **transmitted** on the sim — observed via
+ *    `mcp.getRecentTraffic(...)` returning a `direction:"out"` event with the
+ *    matching text, plus the sim's `commandLog` recording the underlying
+ *    `sendTextMessage` call (this is the load-bearing "not a no-op" assertion);
+ * 4. `report_outcome` was recorded — the `recordOutcome` callback saw the
+ *    decoded outcome, and the returned {@link TurnResult.outcome} matches the
+ *    scripted outcome.
+ *
+ * No live SDK, no network, virtual time; the M3 seam is proven against the
+ * sim in one process (plan §1, §4).
+ */
+
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  contact,
+  defineWorld,
+  node,
+} from "@dpup/meshcore-sim";
+
+import { createTools } from "../../src/agent/tools.js";
+import { EventLog } from "../../src/meshcore/eventlog.js";
+import { MeshcoreMcpClient } from "../../src/meshcore/mcp-client.js";
+import type {
+  TurnContext,
+  TurnOutcome,
+} from "../../src/agent/session.js";
+import { FakeAgentSession, scriptTurn } from "../helpers/fake-session.js";
+import { makeSimServer } from "../helpers/sim-server.js";
+import type { SimServer } from "../helpers/sim-server.js";
+
+/**
+ * Seeded world: a home node plus a single resolvable contact. The contact's
+ * display name is **lowercase `"alice"`** so the M3 brief's scripted target
+ * (`{ target: "alice" }`) resolves directly through the device layer's
+ * by-name lookup (`findContactByName` is case-sensitive in the sim).
+ */
+function world() {
+  return defineWorld({
+    homeNodeId: "home",
+    nodes: [node("home"), node("alice")],
+    contacts: [contact("alice", "alice")],
+  });
+}
+
+/** A DM-trigger context — the facade tests don't need the admin gate to fire. */
+const contactCtx: TurnContext = {
+  kind: "contact",
+  contactKey: "alice",
+  decryptVerified: true,
+};
+
+describe("createTools — end-to-end through FakeAgentSession over the sim (M3)", () => {
+  let harness: SimServer | undefined;
+  let client: MeshcoreMcpClient | undefined;
+
+  afterEach(async () => {
+    if (client !== undefined) {
+      await client.close();
+      client = undefined;
+    }
+    if (harness !== undefined) {
+      await harness.cleanup();
+      harness = undefined;
+    }
+  });
+
+  it("dispatches a scripted turn, transmits on the sim, and records the outcome", async () => {
+    harness = await makeSimServer({ world: world() });
+    const mcp = new MeshcoreMcpClient(harness.clientTransport);
+    await mcp.connect();
+    client = mcp;
+
+    // The bridge dependencies: a real EventLog on the SimClock, the recorded
+    // outcomes the test asserts against, and the facade itself.
+    const eventLog = new EventLog(harness.clock);
+    const recordedOutcomes: TurnOutcome[] = [];
+    const { tools, executor } = createTools({
+      mcp,
+      eventLog,
+      recordOutcome: (outcome) => {
+        recordedOutcomes.push(outcome);
+      },
+    });
+
+    // The facade registers exactly the seven PRD §7 tools.
+    expect(tools.map((t) => t.name).sort()).toEqual(
+      [
+        "admin_command",
+        "get_contacts",
+        "get_node_status",
+        "get_recent_activity",
+        "get_telemetry",
+        "report_outcome",
+        "send_mesh_message",
+      ].sort(),
+    );
+
+    // The exact scripted turn from the M3 brief.
+    const scripted: TurnOutcome = {
+      decision: "reply",
+      reason: "responded to status request",
+    };
+    const fake = new FakeAgentSession([
+      scriptTurn({
+        tools: [
+          { name: "get_node_status", input: {} },
+          {
+            name: "send_mesh_message",
+            input: { target: "alice", text: "node ok" },
+          },
+          {
+            name: "report_outcome",
+            input: { decision: "reply", reason: "responded to status request" },
+          },
+        ],
+        outcome: scripted,
+      }),
+    ]);
+
+    const result = await fake.runTurn(
+      "alice asked: is the home node ok?",
+      contactCtx,
+      executor,
+    );
+
+    // (1) The executor was invoked for each scripted tool in order, with the
+    //     supplied TurnContext threaded into every call.
+    expect(fake.calls.map((c) => c.name)).toEqual([
+      "get_node_status",
+      "send_mesh_message",
+      "report_outcome",
+    ]);
+    for (const call of fake.calls) {
+      expect(call.ctx).toEqual(contactCtx);
+    }
+
+    // (2) get_node_status's ToolResult.content summarizes the home node using
+    //     a real device-side field — not a stubbed string. The facade emits
+    //     `kind=home` and `node=<name>`; assert on both. The exact home name
+    //     varies by the sim's display convention (plan §7 M0), so just assert
+    //     a non-empty `node=` clause is present.
+    const statusCall = fake.calls[0];
+    expect(statusCall?.result?.content).toBeDefined();
+    const statusContent = statusCall?.result?.content ?? "";
+    expect(statusContent).toContain("kind=home");
+    expect(statusContent).toMatch(/\bnode=\S+/);
+    expect(statusContent).toContain("reachable=true");
+
+    // (3) send_mesh_message actually transmitted on the sim — two independent
+    //     witnesses: (a) the device layer's traffic buffer (a real out-event
+    //     reflecting the send), and (b) the sim's own commandLog (the
+    //     SimConnection.sendTextMessage call). Either alone could be a no-op;
+    //     both together prove the path went all the way through.
+
+    // (a) traffic-buffer witness: an out-event with text "node ok".
+    const traffic = await mcp.getRecentTraffic();
+    const outEvents = traffic.filter((e) => e.direction === "out");
+    expect(outEvents.length).toBeGreaterThanOrEqual(1);
+    expect(outEvents.some((e) => e.text === "node ok")).toBe(true);
+
+    // (b) commandLog witness: the SimConnection received the underlying
+    //     sendTextMessage call, naming alice's contact resolution.
+    const sendCommands = harness.sim.commandLog.filter(
+      (c) => c.method === "sendTextMessage",
+    );
+    expect(sendCommands.length).toBeGreaterThanOrEqual(1);
+    // Sim records the resolved target — assert the call carried our text.
+    const sendCommand = sendCommands[0];
+    expect(sendCommand?.args).toMatchObject({ text: "node ok" });
+
+    // The send_mesh_message executor result names what was transmitted.
+    const sendResultContent = fake.calls[1]?.result?.content ?? "";
+    expect(sendResultContent).toContain("sent kind=contact");
+    expect(sendResultContent).toContain("\"node ok\"");
+
+    // (4) report_outcome was recorded — both via the injected recordOutcome
+    //     callback AND surfaced as the TurnResult.outcome (the dual-capture
+    //     M3 wires for the ManagedAgentSession adapter — PRD §7, plan §6 #4).
+    expect(recordedOutcomes).toEqual([scripted]);
+    expect(result.outcome).toEqual(scripted);
+
+    // The report_outcome executor returned the ack content + surfaced the
+    // outcome via ToolResult.outcome (the alternate capture path).
+    const reportCall = fake.calls[2];
+    expect(reportCall?.result?.content).toBe("ok");
+    expect(reportCall?.result?.outcome).toEqual(scripted);
+  });
+});

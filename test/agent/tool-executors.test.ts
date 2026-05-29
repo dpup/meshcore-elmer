@@ -1,0 +1,286 @@
+/**
+ * M3 unit tests — focused, deterministic checks on the executor seam (plan §7
+ * "M3 — Acceptance tests"). These don't need the sim — they exercise the
+ * dispatch surface itself: unknown tool names, the event-log read path,
+ * input validation. The end-to-end behaviour against the sim is covered in
+ * `tools.test.ts`.
+ *
+ * What's pinned here:
+ *
+ * 1. An unknown tool name returns an error-shaped {@link ToolResult} —
+ *    **does not throw** across the boundary (PRD §9.3).
+ * 2. `get_recent_activity` reads from the {@link EventLog} (NOT
+ *    `meshcore-mcp` directly — PRD §7 note) and the summary reflects the
+ *    log's contents (event ids and texts).
+ * 3. The `input_schema`s reject malformed input via an error-shaped
+ *    {@link ToolResult}: `send_mesh_message` without `target` or `text`;
+ *    `admin_command` without `target_node` or `command`; `get_telemetry`
+ *    without `contact`; `report_outcome` with a bad `decision`.
+ */
+
+import { describe, expect, it } from "vitest";
+import type { Clock, TimerHandle, TrafficEvent } from "@dpup/meshcore-mcp";
+
+import { createTools } from "../../src/agent/tools.js";
+import { EventLog } from "../../src/meshcore/eventlog.js";
+import type { MeshcoreMcpClient } from "../../src/meshcore/mcp-client.js";
+import type { TurnContext, TurnOutcome } from "../../src/agent/session.js";
+
+/** A minimal hand-advanced {@link Clock} — only `now()` is read here. */
+class FakeClock implements Clock {
+  constructor(private t = 0) {}
+  now(): number {
+    return this.t;
+  }
+  set(t: number): void {
+    this.t = t;
+  }
+  setTimeout(): TimerHandle {
+    throw new Error("the executor must not schedule timers");
+  }
+  clearTimeout(): void {
+    throw new Error("the executor must not schedule timers");
+  }
+}
+
+/** A canonical channel-trigger context — threaded through every dispatch. */
+const channelCtx: TurnContext = {
+  kind: "channel",
+  channelIdx: 2,
+  decryptVerified: true,
+};
+
+/** A {@link MeshcoreMcpClient} stand-in that throws if a device method is reached. */
+function unreachableMcp(): MeshcoreMcpClient {
+  const trap = (): never => {
+    throw new Error(
+      "test invariant: this test must not reach the mcp client — failed input " +
+        "validation should short-circuit before any device call",
+    );
+  };
+  // The executor only reads these methods; cast through `unknown` keeps the
+  // narrowing local without an `any`.
+  return {
+    getNodeHealth: trap,
+    surveyMesh: trap,
+    sendMessage: trap,
+    admin: trap,
+    getRecentTraffic: trap,
+  } as unknown as MeshcoreMcpClient;
+}
+
+/** Build a verified inbound contact event. */
+function evt(
+  id: string,
+  at: number,
+  over: Partial<TrafficEvent> = {},
+): TrafficEvent {
+  return {
+    id,
+    at,
+    kind: "contact",
+    decryptVerified: true,
+    direction: "in",
+    ...over,
+  };
+}
+
+describe("createTools executor — focused per-tool unit tests (M3)", () => {
+  it("an unknown tool name returns an error-shaped ToolResult — does not throw", async () => {
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog: new EventLog(new FakeClock()),
+      recordOutcome: () => undefined,
+    });
+
+    // Must resolve to a ToolResult — never throw across the boundary.
+    const result = await executor("not_a_real_tool", {}, channelCtx);
+    expect(result.content).toMatch(/^error:/i);
+    expect(result.content).toContain("not_a_real_tool");
+  });
+
+  it("get_recent_activity reads from EventLog and the summary reflects the log's contents", async () => {
+    const clock = new FakeClock(10_000);
+    const eventLog = new EventLog(clock);
+    // Three events, one of which carries text.
+    eventLog.record(
+      evt("evt-1", 9_000, { sender: "alice", text: "anyone copy?" }),
+    );
+    eventLog.record(
+      evt("evt-2", 9_500, { sender: "bob", text: "loud and clear" }),
+    );
+    eventLog.record(
+      evt("evt-3", 9_900, { kind: "channel", channelIdx: 3, text: "weather check" }),
+    );
+
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog,
+      recordOutcome: () => undefined,
+    });
+
+    // No `since` → summary covers every retained event.
+    const all = await executor("get_recent_activity", {}, channelCtx);
+    expect(all.content).toContain("events=3");
+    expect(all.content).toContain("evt-1");
+    expect(all.content).toContain("evt-2");
+    expect(all.content).toContain("evt-3");
+    expect(all.content).toContain("anyone copy?");
+    expect(all.content).toContain("weather check");
+
+    // Relative `since` resolved against the event log's clock — clock=10_000,
+    // "1s" cutoff is 9_000; both `evt-1` (9_000) and later events qualify.
+    // `2s` cutoff is 8_000; same. A tiny `100ms` window covers only evt-3.
+    const narrow = await executor(
+      "get_recent_activity",
+      { since: "1s" },
+      channelCtx,
+    );
+    expect(narrow.content).toContain("events=3");
+
+    // An ISO timestamp greater than every event's `at` returns "no recent activity".
+    const future = await executor(
+      "get_recent_activity",
+      { since: new Date(99_999_999_999).toISOString() },
+      channelCtx,
+    );
+    expect(future.content).toContain("no recent activity");
+  });
+
+  it("get_recent_activity rejects malformed `since` via an error ToolResult", async () => {
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog: new EventLog(new FakeClock()),
+      recordOutcome: () => undefined,
+    });
+
+    const bad = await executor(
+      "get_recent_activity",
+      { since: "not-a-duration-or-iso" },
+      channelCtx,
+    );
+    expect(bad.content).toMatch(/^error:/i);
+    expect(bad.content).toContain("since");
+  });
+
+  it("send_mesh_message rejects missing target/text via an error ToolResult — never throws", async () => {
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog: new EventLog(new FakeClock()),
+      recordOutcome: () => undefined,
+    });
+
+    // Missing both fields.
+    const noFields = await executor("send_mesh_message", {}, channelCtx);
+    expect(noFields.content).toMatch(/^error:/i);
+    expect(noFields.content).toContain("target");
+
+    // Missing text.
+    const noText = await executor(
+      "send_mesh_message",
+      { target: "alice" },
+      channelCtx,
+    );
+    expect(noText.content).toMatch(/^error:/i);
+    expect(noText.content).toContain("text");
+
+    // Missing target.
+    const noTarget = await executor(
+      "send_mesh_message",
+      { text: "hello" },
+      channelCtx,
+    );
+    expect(noTarget.content).toMatch(/^error:/i);
+    expect(noTarget.content).toContain("target");
+
+    // Non-boolean confirm.
+    const badConfirm = await executor(
+      "send_mesh_message",
+      { target: "alice", text: "hi", confirm: "yes" },
+      channelCtx,
+    );
+    expect(badConfirm.content).toMatch(/^error:/i);
+    expect(badConfirm.content).toContain("confirm");
+  });
+
+  it("admin_command rejects missing target_node/command via an error ToolResult", async () => {
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog: new EventLog(new FakeClock()),
+      recordOutcome: () => undefined,
+    });
+
+    const noNode = await executor(
+      "admin_command",
+      { command: "reboot" },
+      channelCtx,
+    );
+    expect(noNode.content).toMatch(/^error:/i);
+    expect(noNode.content).toContain("target_node");
+
+    const noCommand = await executor(
+      "admin_command",
+      { target_node: "home" },
+      channelCtx,
+    );
+    expect(noCommand.content).toMatch(/^error:/i);
+    expect(noCommand.content).toContain("command");
+  });
+
+  it("get_telemetry rejects missing contact via an error ToolResult", async () => {
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog: new EventLog(new FakeClock()),
+      recordOutcome: () => undefined,
+    });
+
+    const empty = await executor("get_telemetry", {}, channelCtx);
+    expect(empty.content).toMatch(/^error:/i);
+    expect(empty.content).toContain("contact");
+  });
+
+  it("report_outcome rejects bad input and never reaches the recorder on failure", async () => {
+    const recorded: TurnOutcome[] = [];
+    const { executor } = createTools({
+      mcp: unreachableMcp(),
+      eventLog: new EventLog(new FakeClock()),
+      recordOutcome: (o) => {
+        recorded.push(o);
+      },
+    });
+
+    const badDecision = await executor(
+      "report_outcome",
+      { decision: "maybe", reason: "unsure" },
+      channelCtx,
+    );
+    expect(badDecision.content).toMatch(/^error:/i);
+    expect(badDecision.content).toContain("decision");
+    expect(badDecision.outcome).toBeUndefined();
+    expect(recorded).toEqual([]);
+
+    const noReason = await executor(
+      "report_outcome",
+      { decision: "ignore" },
+      channelCtx,
+    );
+    expect(noReason.content).toMatch(/^error:/i);
+    expect(noReason.content).toContain("reason");
+    expect(recorded).toEqual([]);
+
+    // A well-formed call passes through.
+    const good = await executor(
+      "report_outcome",
+      { decision: "ignore", reason: "silence is golden" },
+      channelCtx,
+    );
+    expect(good.content).toBe("ok");
+    expect(good.outcome).toEqual({
+      decision: "ignore",
+      reason: "silence is golden",
+    });
+    expect(recorded).toEqual([
+      { decision: "ignore", reason: "silence is golden" },
+    ]);
+  });
+});

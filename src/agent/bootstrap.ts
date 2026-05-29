@@ -31,17 +31,18 @@ const ENVIRONMENT_NAME = "meshcore-elmer-env";
 /**
  * Inputs to {@link ensureAgent}. Carries the bits of {@link ElmerConfig} that
  * pin the agent shape (model, optional pre-bootstrapped id) plus the registered
- * custom tools (the agent-facing facade). At M2 callers pass `tools: []`; M3
- * fills the real registry per PRD §7.
+ * custom tools (the agent-facing facade) and the system prompt. At M3 callers
+ * pass the seven facade {@link CustomToolDef}s from `createTools(...)` plus the
+ * `SYSTEM_PROMPT` constant from `./prompt.ts`.
  */
 export interface EnsureAgentInputs {
   /** The pinned model (PRD §6 — default `claude-sonnet-4-6`). */
   model: string;
   /** Optional pre-bootstrapped agent id (PRD §9.1) — retrieve-only when set. */
   agentId?: string;
-  /** The custom tools to register on the agent (PRD §7). Empty at M2. */
+  /** The custom tools to register on the agent (PRD §7). M3 fills the seven. */
   tools: CustomToolDef[];
-  /** Optional system prompt (PRD §6) — drafted at M3, refined at M5. */
+  /** Optional system prompt (PRD §6) — drafted at M3 (`prompt.ts`), refined at M5. */
   system?: string;
 }
 
@@ -53,12 +54,33 @@ export interface EnsureAgentInputs {
  *
  * **Never** registers `betaAgentToolset20260401` — custom tools only (PRD §6,
  * plan §3).
+ *
+ * ### Drift caveat for an already-bootstrapped agent (M3 → M5/M9)
+ *
+ * For an already-bootstrapped `agentId`, this currently performs a `retrieve`
+ * only — the server-side agent (system prompt + tool registry) is **trusted**
+ * to match the local M3 definitions. That is fine for M3 (the prompt + tools
+ * are new at this milestone, so any operator running M3 reaches this path with
+ * a fresh agent), but it means a later edit to `SYSTEM_PROMPT` or the tool set
+ * will not propagate to an old agent until an explicit update.
+ *
+ * PRD §10 ("Mid-session updates") and plan §10 (the SDK's
+ * `beta.agents.versions.create` / `client.beta.agents.update` mid-session
+ * update path) allow this to be done while the session is `idle`. M5
+ * (prompt refinement) and M9 (deploy) are where this should be wired —
+ * either fingerprinting the local prompt + tool registry and bumping the
+ * agent version when the fingerprint drifts, or a one-shot operator
+ * `--update-agent` flag. Until then, drift is a documented risk, not a
+ * silent surprise.
  */
 export async function ensureAgent(
   client: Anthropic,
   inputs: EnsureAgentInputs,
 ): Promise<string> {
   if (inputs.agentId !== undefined) {
+    // TODO(M5/M9): fingerprint `inputs.system` + `inputs.tools` and bump the
+    // agent version via `beta.agents.versions.create` when the fingerprint
+    // diverges from the retrieved agent. See the drift caveat above.
     const existing = await client.beta.agents.retrieve(inputs.agentId);
     return existing.id;
   }

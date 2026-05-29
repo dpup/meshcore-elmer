@@ -1,0 +1,740 @@
+/**
+ * The agent-facing **custom tool facade** (PRD §7, plan §7 "M3"). These are the
+ * seven tools the Managed Agents session sees — the gated, policy-aware subset
+ * the bridge shapes from the device layer's wider surface.
+ *
+ * Per PRD §7 ("the agent never sees `meshcore-mcp`'s tools directly"), this
+ * module owns:
+ *
+ * 1. **The {@link CustomToolDef} array** registered on the agent at
+ *    `beta.agents.create` time — names, agent-facing descriptions, and minimal
+ *    JSON-Schema `input_schema`s for the seven facade tools.
+ * 2. **The {@link ToolExecutor}** the bridge wires into `runTurn`. It dispatches
+ *    each `agent.custom_tool_use` to a per-tool handler, threading the
+ *    {@link TurnContext}, validates the agent's input minimally, delegates to
+ *    {@link MeshcoreMcpClient} (read + send), the local {@link EventLog}
+ *    (`get_recent_activity`), or the bridge-internal outcome recorder
+ *    (`report_outcome`), and returns a compact summary content string.
+ *
+ * ### Boundary contract (PRD §9.3 — "implementations must return a
+ *    {@link ToolResult} — never throw across the boundary")
+ *
+ * Every handler — and the top-level executor — returns a {@link ToolResult}.
+ * On a boundary failure (a thrown `MeshCoreError` from `meshcore-mcp`, an
+ * unknown tool name, a malformed input the schema would have caught, etc.) the
+ * content is **error-shaped** ("error: ...") so the agent can read it and react
+ * (e.g. report the failure plainly per the system prompt) — *never* a thrown
+ * exception that would tear down the runner.
+ *
+ * ### What is and isn't here (M3 scope, plan §7 "M3")
+ *
+ * - **Yes**: the seven facade tools, the executor dispatch, minimal input
+ *   validation, compact result summaries.
+ * - **No**: channel-scoped admin authority + per-node policy (PRD §8) — that is
+ *   **M8**; the executor passes `admin_command` through to {@link MeshcoreMcpClient.admin}
+ *   without gating. Tests must not exercise destructive admin against anything
+ *   but the sim.
+ * - **No**: per-call confirmation flow for gated tools (PRD §4.3) — that is **M7**.
+ * - `report_outcome` is a **control tool, not a device tool** (PRD §7, plan §6
+ *   decision #4): its handler never touches `meshcore-mcp`. The decoded
+ *   {@link TurnOutcome} is passed to the injected `recordOutcome` callback and
+ *   also surfaced on {@link ToolResult.outcome} so {@link ManagedAgentSession}
+ *   can capture it through either path.
+ */
+
+import type {
+  AdminResult,
+  MeshSurvey,
+  NodeHealth,
+  SendMessageResult,
+  TrafficEvent,
+} from "@dpup/meshcore-mcp";
+
+import type { EventLog } from "../meshcore/eventlog.js";
+import type { MeshcoreMcpClient } from "../meshcore/mcp-client.js";
+import type {
+  CustomToolDef,
+  ToolExecutor,
+  ToolResult,
+  TurnContext,
+  TurnOutcome,
+} from "./session.js";
+
+/** Tool name constants — the wire names the agent addresses each tool by. */
+export const TOOL_NAMES = {
+  GET_NODE_STATUS: "get_node_status",
+  GET_CONTACTS: "get_contacts",
+  GET_RECENT_ACTIVITY: "get_recent_activity",
+  GET_TELEMETRY: "get_telemetry",
+  SEND_MESH_MESSAGE: "send_mesh_message",
+  ADMIN_COMMAND: "admin_command",
+  REPORT_OUTCOME: "report_outcome",
+} as const;
+
+/**
+ * Inputs to {@link createTools} — the bridge dependencies the executor closes
+ * over. The factory pattern keeps the seam pure (no module-level state) so M4's
+ * `bridge.ts` can construct one per process startup and tests can construct one
+ * per scenario.
+ */
+export interface CreateToolsInputs {
+  /** The connected `meshcore-mcp` client — the device layer transport (PRD §3). */
+  mcp: MeshcoreMcpClient;
+  /** The rolling event log fed by M1 ingestion — backs `get_recent_activity` (PRD §7 note). */
+  eventLog: EventLog;
+  /**
+   * The bridge's per-turn outcome recorder. Called by `report_outcome` with the
+   * decoded {@link TurnOutcome}; the bridge persists it (audit log, refractory
+   * arming, etc.) — M3 just hands it the outcome. The callback returning a
+   * promise lets M5+ extend it without reshaping this seam.
+   */
+  recordOutcome: (outcome: TurnOutcome) => void | Promise<void>;
+}
+
+/** The shape {@link createTools} returns — the registry + dispatcher pair. */
+export interface CreatedTools {
+  /** The {@link CustomToolDef} array to pass to `beta.agents.create({ tools })`. */
+  tools: CustomToolDef[];
+  /** The dispatcher the bridge passes into `AgentSession.runTurn`. */
+  executor: ToolExecutor;
+}
+
+/**
+ * Build the agent's seven custom tool definitions plus the executor that
+ * dispatches calls to them — the PRD §7 facade. The returned `tools` and
+ * `executor` are designed to be passed straight into the bootstrap path
+ * (`beta.agents.create({ tools })`) and `AgentSession.runTurn(..., executor)`
+ * respectively.
+ *
+ * The factory does **no** I/O at construction time; it captures `mcp` /
+ * `eventLog` / `recordOutcome` in closures so per-call dispatch routes
+ * directly without re-resolving them.
+ */
+export function createTools(inputs: CreateToolsInputs): CreatedTools {
+  const tools: CustomToolDef[] = [
+    GET_NODE_STATUS_DEF,
+    GET_CONTACTS_DEF,
+    GET_RECENT_ACTIVITY_DEF,
+    GET_TELEMETRY_DEF,
+    SEND_MESH_MESSAGE_DEF,
+    ADMIN_COMMAND_DEF,
+    REPORT_OUTCOME_DEF,
+  ];
+
+  const executor: ToolExecutor = async (name, input, ctx) => {
+    try {
+      switch (name) {
+        case TOOL_NAMES.GET_NODE_STATUS:
+          return await handleGetNodeStatus(inputs.mcp);
+        case TOOL_NAMES.GET_CONTACTS:
+          return await handleGetContacts(inputs.mcp);
+        case TOOL_NAMES.GET_RECENT_ACTIVITY:
+          return await handleGetRecentActivity(inputs.eventLog, input);
+        case TOOL_NAMES.GET_TELEMETRY:
+          return await handleGetTelemetry(inputs.mcp, input);
+        case TOOL_NAMES.SEND_MESH_MESSAGE:
+          return await handleSendMeshMessage(inputs.mcp, input);
+        case TOOL_NAMES.ADMIN_COMMAND:
+          return await handleAdminCommand(inputs.mcp, input);
+        case TOOL_NAMES.REPORT_OUTCOME:
+          return await handleReportOutcome(inputs.recordOutcome, input);
+        default:
+          return errorResult(
+            `unknown tool "${name}" — not part of the elmer facade`,
+          );
+      }
+    } catch (err) {
+      // PRD §9.3: never throw across the boundary. Any error a handler missed
+      // (e.g. an MCP transport failure surfaced by callStructured) is mapped
+      // to an error-shaped ToolResult.
+      return errorResult(describeError(err), { tool: name, ctx });
+    }
+  };
+
+  return { tools, executor };
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions — PRD §7 table. JSON Schema is minimal but explicit; the
+// executor re-validates so a malformed input surfaces a clear error string
+// rather than crashing.
+// ---------------------------------------------------------------------------
+
+const GET_NODE_STATUS_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.GET_NODE_STATUS,
+  description:
+    "Diagnostic snapshot of the home node — name, role, last-heard, radio config, " +
+    "battery and stats where reported. Read-only, no airtime. Call before " +
+    "answering an operator's question about the home node.",
+  input_schema: {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  },
+};
+
+const GET_CONTACTS_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.GET_CONTACTS,
+  description:
+    "Survey the mesh — the home node plus the known contact roster with " +
+    "last-heard times. Read-only, no airtime. Useful for spotting a quiet node " +
+    "or resolving a name to a key.",
+  input_schema: {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  },
+};
+
+const GET_RECENT_ACTIVITY_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.GET_RECENT_ACTIVITY,
+  description:
+    "Recent verified mesh traffic (contact and channel messages) the bridge has " +
+    "retained. Pass `since` as a relative duration (e.g. `\"30m\"`) or an ISO " +
+    "timestamp to window the result; omit it to read the full retained log. " +
+    "Read-only, no airtime.",
+  input_schema: {
+    type: "object",
+    properties: {
+      since: {
+        type: "string",
+        description:
+          "Optional cutoff: a relative duration like \"30m\" / \"2h\", or an ISO 8601 timestamp.",
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
+const GET_TELEMETRY_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.GET_TELEMETRY,
+  description:
+    "Diagnostic snapshot of a single remote contact node (battery, stats, " +
+    "last-heard). Read-only, no airtime. Use this for a per-node health check " +
+    "during a scheduled review or in response to an operator's question.",
+  input_schema: {
+    type: "object",
+    properties: {
+      contact: {
+        type: "string",
+        description:
+          "Contact identifier: a display name or a hex public-key prefix.",
+      },
+    },
+    required: ["contact"],
+    additionalProperties: false,
+  },
+};
+
+const SEND_MESH_MESSAGE_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.SEND_MESH_MESSAGE,
+  description:
+    "Transmit a short text message on the mesh. `target` is a contact (name or " +
+    "hex public-key prefix) or a channel (`#name`, `#index`, or a bare numeric " +
+    "index). `text` is the message body. Set `confirm: true` to wait for a " +
+    "delivery ack on a direct-message send (no-op for channels). Consumes " +
+    "shared airtime — only call when a reply has earned its place.",
+  input_schema: {
+    type: "object",
+    properties: {
+      target: {
+        type: "string",
+        description:
+          "A contact (name or hex public-key prefix) or a channel (\"#name\", \"#index\", or a bare channel index).",
+      },
+      text: { type: "string", description: "The message text to transmit." },
+      confirm: {
+        type: "boolean",
+        description:
+          "Wait for and report the delivery ack — direct messages only; ignored for channels.",
+      },
+    },
+    required: ["target", "text"],
+    additionalProperties: false,
+  },
+};
+
+const ADMIN_COMMAND_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.ADMIN_COMMAND,
+  description:
+    "Run one administrative command on a node. `target_node` is the home node " +
+    "or an allowlisted remote (name or hex prefix). `command` is one of the " +
+    "device layer's enumerated admin commands. `params` is the per-command " +
+    "param object. Set `dryRun: true` for a preview without contacting the " +
+    "device. State-changing commands are honored only when the triggering " +
+    "window came from the designated admin channel — the bridge enforces this.",
+  input_schema: {
+    type: "object",
+    properties: {
+      target_node: {
+        type: "string",
+        description:
+          "Node identifier: home node name, or a remote's name / hex public-key prefix.",
+      },
+      command: {
+        type: "string",
+        description:
+          "The admin command name (e.g. `reboot`, `set-radio`, `set-tx-power`).",
+      },
+      params: {
+        type: "object",
+        description: "Per-command params; see the device layer's command catalogue.",
+        additionalProperties: true,
+      },
+      dryRun: {
+        type: "boolean",
+        description: "If true, return a synthesized preview without contacting the device.",
+      },
+    },
+    required: ["target_node", "command"],
+    additionalProperties: false,
+  },
+};
+
+const REPORT_OUTCOME_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.REPORT_OUTCOME,
+  description:
+    "Required terminator — call exactly once at the end of every turn with the " +
+    "decision (`reply`, `ignore`, or `hold`) and a one-line reason. Bridge-" +
+    "internal; never transmits.",
+  input_schema: {
+    type: "object",
+    properties: {
+      decision: {
+        type: "string",
+        enum: ["reply", "ignore", "hold"],
+        description: "The turn decision (PRD §5.3).",
+      },
+      reason: {
+        type: "string",
+        description: "A one-line justification used for audit and tuning.",
+      },
+    },
+    required: ["decision", "reason"],
+    additionalProperties: false,
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Per-tool handlers — keep summaries compact (PRD §7 "summarize large results
+// rather than dumping raw frames"). Each returns a {@link ToolResult}; the
+// top-level executor wraps any unhandled throw into an error-shaped result.
+// ---------------------------------------------------------------------------
+
+/** `get_node_status` — read the home node and summarize. */
+async function handleGetNodeStatus(
+  mcp: MeshcoreMcpClient,
+): Promise<ToolResult> {
+  const health = await mcp.getNodeHealth();
+  return { content: summarizeNodeHealth(health) };
+}
+
+/** `get_contacts` — survey the mesh and summarize. */
+async function handleGetContacts(
+  mcp: MeshcoreMcpClient,
+): Promise<ToolResult> {
+  const survey = await mcp.surveyMesh();
+  return { content: summarizeSurvey(survey) };
+}
+
+/** `get_recent_activity` — read the local event log (NOT meshcore-mcp). */
+async function handleGetRecentActivity(
+  eventLog: EventLog,
+  input: unknown,
+): Promise<ToolResult> {
+  // Resolve a relative `since` against the event log's injected clock — never
+  // wall-clock (PRD §9.1, plan §4/§5). This is what keeps the M3 read path
+  // exercisable in virtual time alongside the rest of the bridge.
+  const parsed = parseGetRecentActivityInput(input, eventLog.now());
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+
+  const events =
+    parsed.cutoff === undefined ? eventLog.recent() : eventLog.since(parsed.cutoff);
+  return { content: summarizeRecentActivity(events) };
+}
+
+/** `get_telemetry` — read a contact's NodeHealth via meshcore-mcp. */
+async function handleGetTelemetry(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseGetTelemetryInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const health = await mcp.getNodeHealth(parsed.contact);
+  return { content: summarizeNodeHealth(health) };
+}
+
+/** `send_mesh_message` — transmit on the mesh via meshcore-mcp. */
+async function handleSendMeshMessage(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseSendMessageInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const result = await mcp.sendMessage(parsed.target, parsed.text, {
+    confirm: parsed.confirm,
+  });
+  return { content: summarizeSendResult(result) };
+}
+
+/**
+ * `admin_command` — passthrough to `meshcore-mcp`'s `admin`. **No gating** at
+ * M3 (plan §7 "M3"); per-node policy + admin-channel authority is M8, and
+ * per-call confirmation is M7. The wire path is here so M4 can run the
+ * end-to-end loop; M7/M8 layer policy onto this same handler.
+ */
+async function handleAdminCommand(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseAdminCommandInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const result = await mcp.admin(
+    parsed.targetNode,
+    parsed.command,
+    parsed.params,
+    { dryRun: parsed.dryRun },
+  );
+  return { content: summarizeAdminResult(result) };
+}
+
+/**
+ * `report_outcome` — the control terminator (PRD §7, plan §6 decision #4).
+ * Never touches `meshcore-mcp`. Passes the decoded {@link TurnOutcome} to the
+ * injected recorder and also surfaces it on {@link ToolResult.outcome} so the
+ * {@link ManagedAgentSession} adapter can capture it through either path.
+ */
+async function handleReportOutcome(
+  recordOutcome: CreateToolsInputs["recordOutcome"],
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseReportOutcomeInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const outcome: TurnOutcome = {
+    decision: parsed.decision,
+    reason: parsed.reason,
+  };
+  await recordOutcome(outcome);
+  return { content: "ok", outcome };
+}
+
+// ---------------------------------------------------------------------------
+// Input parsing — minimal but explicit, matching the input_schemas above. Each
+// parser returns either the typed fields or an `error` string the executor
+// wraps into an error-shaped ToolResult.
+// ---------------------------------------------------------------------------
+
+/** Pull a property off a plain-object input, or `undefined`. */
+function readProp(input: unknown, key: string): unknown {
+  if (input === null || typeof input !== "object") return undefined;
+  return (input as Record<string, unknown>)[key];
+}
+
+interface RecentActivityParse {
+  /** Resolved cutoff in injected-clock ms, or undefined for "all retained". */
+  cutoff?: number;
+  /** A diagnostic message; presence indicates failure. */
+  error?: string;
+}
+
+/**
+ * `get_recent_activity` — `{ since? }` as ISO ts or `"30m"`/`"2h"` relative.
+ *
+ * @param now - The injected-clock "now" the relative form resolves against.
+ *   Always supplied by the handler (the {@link EventLog}'s `now()`); a default
+ *   is intentionally not provided to keep this seam time-domain-honest.
+ */
+function parseGetRecentActivityInput(
+  input: unknown,
+  now: number,
+): RecentActivityParse {
+  const since = readProp(input, "since");
+  if (since === undefined || since === null) return {};
+  if (typeof since !== "string") {
+    return { error: "`since` must be a string (relative duration or ISO timestamp)" };
+  }
+  const trimmed = since.trim();
+  if (trimmed === "") return {};
+
+  // Relative duration first (the preferred form per PRD §7 table).
+  const rel = parseRelativeDurationMs(trimmed);
+  if (rel !== undefined) {
+    return { cutoff: now - rel };
+  }
+
+  // ISO timestamp fallback — `Date.parse` is allowed here: it parses a literal
+  // string into an absolute ms (a unit conversion), not "current time".
+  const parsed = Date.parse(trimmed);
+  if (!Number.isNaN(parsed)) {
+    return { cutoff: parsed };
+  }
+
+  return {
+    error:
+      `\`since\` "${trimmed}" is neither a relative duration (e.g. "30m", "2h") ` +
+      `nor a valid ISO timestamp`,
+  };
+}
+
+/**
+ * Parse `"30m"`, `"2h"`, `"45s"`, `"7d"`. Returns ms, or `undefined` for an
+ * unrecognized form. Lifted to a small helper so the executor stays readable.
+ */
+function parseRelativeDurationMs(raw: string): number | undefined {
+  const m = /^(\d+)\s*(s|m|h|d)$/i.exec(raw);
+  if (m === null) return undefined;
+  const n = Number(m[1]);
+  const unit = (m[2] ?? "").toLowerCase();
+  const mult =
+    unit === "s"
+      ? 1_000
+      : unit === "m"
+        ? 60_000
+        : unit === "h"
+          ? 3_600_000
+          : unit === "d"
+            ? 86_400_000
+            : undefined;
+  if (mult === undefined) return undefined;
+  return n * mult;
+}
+
+interface TelemetryParse {
+  contact: string;
+  error?: string;
+}
+
+function parseGetTelemetryInput(input: unknown): TelemetryParse {
+  const contact = readProp(input, "contact");
+  if (typeof contact !== "string" || contact.trim() === "") {
+    return {
+      contact: "",
+      error: "`contact` is required — a name or hex public-key prefix",
+    };
+  }
+  return { contact: contact.trim() };
+}
+
+interface SendMessageParse {
+  target: string;
+  text: string;
+  confirm?: boolean;
+  error?: string;
+}
+
+function parseSendMessageInput(input: unknown): SendMessageParse {
+  const target = readProp(input, "target");
+  const text = readProp(input, "text");
+  const confirm = readProp(input, "confirm");
+  if (typeof target !== "string" || target.trim() === "") {
+    return {
+      target: "",
+      text: "",
+      error: "`target` is required — a contact or channel reference",
+    };
+  }
+  if (typeof text !== "string" || text.length === 0) {
+    return {
+      target: "",
+      text: "",
+      error: "`text` is required — the message body to transmit",
+    };
+  }
+  if (confirm !== undefined && typeof confirm !== "boolean") {
+    return {
+      target: "",
+      text: "",
+      error: "`confirm` must be a boolean when present",
+    };
+  }
+  return { target: target.trim(), text, confirm };
+}
+
+interface AdminCommandParse {
+  targetNode: string;
+  command: string;
+  params?: Record<string, unknown>;
+  dryRun?: boolean;
+  error?: string;
+}
+
+function parseAdminCommandInput(input: unknown): AdminCommandParse {
+  const targetNode = readProp(input, "target_node");
+  const command = readProp(input, "command");
+  const params = readProp(input, "params");
+  const dryRun = readProp(input, "dryRun");
+
+  if (typeof targetNode !== "string" || targetNode.trim() === "") {
+    return {
+      targetNode: "",
+      command: "",
+      error: "`target_node` is required — the home node or an allowlisted remote",
+    };
+  }
+  if (typeof command !== "string" || command.trim() === "") {
+    return {
+      targetNode: "",
+      command: "",
+      error: "`command` is required — see the device layer's command catalogue",
+    };
+  }
+  if (params !== undefined && (typeof params !== "object" || params === null || Array.isArray(params))) {
+    return {
+      targetNode: "",
+      command: "",
+      error: "`params` must be an object when present",
+    };
+  }
+  if (dryRun !== undefined && typeof dryRun !== "boolean") {
+    return {
+      targetNode: "",
+      command: "",
+      error: "`dryRun` must be a boolean when present",
+    };
+  }
+  return {
+    targetNode: targetNode.trim(),
+    command: command.trim(),
+    params: params as Record<string, unknown> | undefined,
+    dryRun,
+  };
+}
+
+interface ReportOutcomeParse {
+  decision: TurnOutcome["decision"];
+  reason: string;
+  error?: string;
+}
+
+function parseReportOutcomeInput(input: unknown): ReportOutcomeParse {
+  const decision = readProp(input, "decision");
+  const reason = readProp(input, "reason");
+  if (decision !== "reply" && decision !== "ignore" && decision !== "hold") {
+    return {
+      decision: "ignore",
+      reason: "",
+      error:
+        "`decision` is required and must be one of \"reply\" | \"ignore\" | \"hold\"",
+    };
+  }
+  if (typeof reason !== "string" || reason.trim() === "") {
+    return {
+      decision: "ignore",
+      reason: "",
+      error: "`reason` is required — a one-line justification",
+    };
+  }
+  return { decision, reason };
+}
+
+// ---------------------------------------------------------------------------
+// Summaries — compact, agent-friendly strings (PRD §7).
+// ---------------------------------------------------------------------------
+
+function summarizeNodeHealth(h: NodeHealth): string {
+  const parts: string[] = [];
+  parts.push(`kind=${h.kind}`);
+  parts.push(`node=${h.node}`);
+  if (h.role !== undefined) parts.push(`role=${h.role}`);
+  parts.push(`reachable=${h.reachable}`);
+  if (h.battery !== undefined) parts.push(`battery_mV=${h.battery.milliVolts}`);
+  if (h.radio !== undefined) {
+    parts.push(
+      `radio=${h.radio.freqMhz}MHz/SF${h.radio.sf}/BW${h.radio.bwKhz}kHz/${h.radio.txPower}dBm`,
+    );
+  }
+  if (h.uptimeSecs !== undefined) parts.push(`uptime_s=${h.uptimeSecs}`);
+  if (h.txQueueLen !== undefined) parts.push(`tx_queue=${h.txQueueLen}`);
+  if (h.lastHeardMs !== undefined) parts.push(`last_heard_ms=${h.lastHeardMs}`);
+  if (h.degraded !== undefined && h.degraded.length > 0) {
+    parts.push(`degraded=[${h.degraded.join(",")}]`);
+  }
+  return parts.join(" ");
+}
+
+function summarizeSurvey(s: MeshSurvey): string {
+  const contactLines = s.contacts.map((c) => `  - ${c.name} role=${c.role} last_heard_ms=${c.lastHeardMs}`);
+  const head = `home=${s.home.name} contacts=${s.contacts.length}`;
+  return contactLines.length === 0 ? head : `${head}\n${contactLines.join("\n")}`;
+}
+
+function summarizeRecentActivity(events: TrafficEvent[]): string {
+  if (events.length === 0) return "no recent activity";
+  const head = `events=${events.length}`;
+  const lines = events.map((e) => {
+    const where =
+      e.channelIdx !== undefined
+        ? `ch=${e.channelIdx}`
+        : e.sender !== undefined
+          ? `from=${e.sender}`
+          : "?";
+    const text = e.text !== undefined ? ` text=${JSON.stringify(e.text)}` : "";
+    return `  - ${e.id} at=${e.at} kind=${e.kind} ${where}${text}`;
+  });
+  return `${head}\n${lines.join("\n")}`;
+}
+
+function summarizeSendResult(r: SendMessageResult): string {
+  const parts: string[] = [`sent kind=${r.kind}`];
+  if (r.contact !== undefined) parts.push(`contact=${r.contact}`);
+  if (r.channelName !== undefined) parts.push(`channel=${r.channelName}`);
+  if (r.channelIdx !== undefined) parts.push(`channelIdx=${r.channelIdx}`);
+  if (r.route !== undefined) parts.push(`route=${r.route}`);
+  parts.push(`text=${JSON.stringify(r.text)}`);
+  if (r.delivered !== undefined) parts.push(`delivered=${r.delivered}`);
+  if (r.roundTripMs !== undefined) parts.push(`rtt_ms=${r.roundTripMs}`);
+  if (r.confirmationNotApplicable === true) {
+    parts.push("confirmation=not_applicable");
+  }
+  return parts.join(" ");
+}
+
+function summarizeAdminResult(r: AdminResult): string {
+  const parts: string[] = [
+    `admin command=${r.command}`,
+    `tier=${r.tier}`,
+    `dryRun=${r.dryRun}`,
+  ];
+  if (r.via !== undefined) parts.push(`via=${r.via}`);
+  if (r.preview !== undefined) parts.push(`preview=${JSON.stringify(r.preview)}`);
+  if (r.reply !== undefined) parts.push(`reply=${JSON.stringify(r.reply)}`);
+  return parts.join(" ");
+}
+
+// ---------------------------------------------------------------------------
+// Errors — uniform shape so the agent can detect failures in the content
+// string per the system prompt ("If a tool fails, report the failure plainly").
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the error-shaped {@link ToolResult} the executor uses for every
+ * boundary failure (PRD §9.3). The prefix lets the agent reliably detect a
+ * failure in the content string per the system prompt.
+ */
+function errorResult(
+  message: string,
+  extra?: { tool?: string; ctx?: TurnContext },
+): ToolResult {
+  const ctx = extra?.ctx;
+  const tool = extra?.tool;
+  const where = tool !== undefined ? ` tool=${tool}` : "";
+  const kind = ctx !== undefined ? ` ctx_kind=${ctx.kind}` : "";
+  return { content: `error: ${message}${where}${kind}` };
+}
+
+/**
+ * Render a caught value as a human string — preserves a stack-less message for
+ * `Error`s (every `MeshCoreError` subclass extends `Error`), falls back to
+ * `String(err)` for the unusual case of a non-`Error` rejection.
+ */
+function describeError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}

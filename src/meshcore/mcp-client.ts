@@ -17,12 +17,14 @@
  *   `StdioClientTransport`. The device transport + secrets ride in `mcp.env`
  *   (PRD §8.4); the bridge never reads them.
  *
- * **M0 → M1 scope.** M0 added {@link connect}, {@link close}, {@link surveyMesh},
- * {@link getNodeHealth}. **M1 adds inbound ingestion** against this same connected
- * client (PRD §4.1, plan §7 "M1"): {@link getRecentTraffic} (the pull half) and
- * {@link subscribeTraffic} (the live-traffic subscription primitive — subscribe +
- * notify-then-pull + dedupe-by-`id`). `sendMessage` / `admin` (M3+) remain
- * deliberately un-stubbed and are added in their milestone.
+ * **M0 → M1 → M3 scope.** M0 added {@link connect}, {@link close},
+ * {@link surveyMesh}, {@link getNodeHealth}. M1 added inbound ingestion against
+ * this same connected client (PRD §4.1, plan §7 "M1"): {@link getRecentTraffic}
+ * (the pull half) and {@link subscribeTraffic} (the live-traffic subscription
+ * primitive — subscribe + notify-then-pull + dedupe-by-`id`). **M3 adds the
+ * action wrappers** (plan §7 "M3"): {@link sendMessage} over `send_message` and
+ * {@link admin} over `admin`. Both are structural transports only — gating
+ * (M7/M8) wraps in the executor seam (`src/agent/tools.ts`), not here.
  *
  * **The notify-then-pull contract** (PRD §4.1, plan §2 — verified, not assumed).
  * `meshcore://traffic/live` is subscribable but **notify-then-pull**: a new event
@@ -41,7 +43,21 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { MeshSurvey, NodeHealth, TrafficEvent } from "@dpup/meshcore-mcp";
+import type {
+  AdminResult,
+  MeshSurvey,
+  NodeHealth,
+  SendMessageResult,
+  TrafficEvent,
+} from "@dpup/meshcore-mcp";
+
+/**
+ * Re-export of `meshcore-mcp`'s {@link SendMessageResult} so callers that only
+ * touch this client wrapper need not also depend on `@dpup/meshcore-mcp` for the
+ * structured-output type. The shape is verbatim from the device layer (PRD §9.2
+ * "do not redeclare device shapes").
+ */
+export type { SendMessageResult, AdminResult } from "@dpup/meshcore-mcp";
 
 /** The MCP client identity advertised to the `meshcore-mcp` server. */
 const CLIENT_NAME = "meshcore-elmer";
@@ -215,6 +231,58 @@ export class MeshcoreMcpClient {
       args,
     );
     return out.events;
+  }
+
+  /**
+   * `send_message` — transmit `text` to a contact or a channel (PRD §7, backs
+   * `send_mesh_message`). `target` is the device layer's resolution string: a
+   * contact name / hex-key prefix, or a channel reference (`"#name"`,
+   * `"#<index>"`, or a bare numeric index). Returns the structured
+   * {@link SendMessageResult} digest verbatim.
+   *
+   * `opts.confirm` carries `meshcore-mcp`'s **delivery-ack** semantics
+   * (round-trip reporting for contact sends) — **not** the bridge's §4.3
+   * approval gate (PRD §7 "two senses of 'confirm'"). For a channel/broadcast
+   * the device reports `confirmationNotApplicable: true` rather than silently
+   * ignoring it. Boundary error handling is uniform: an MCP error result is
+   * thrown as an `Error` by {@link callStructured}; the executor seam catches
+   * those into an error-shaped `ToolResult` (PRD §9.3).
+   */
+  async sendMessage(
+    target: string,
+    text: string,
+    opts: { confirm?: boolean } = {},
+  ): Promise<SendMessageResult> {
+    const args: Record<string, unknown> = { target, text };
+    if (opts.confirm !== undefined) args.confirm = opts.confirm;
+    return this.callStructured<SendMessageResult>("send_message", args);
+  }
+
+  /**
+   * `admin` — run one enumerated admin command against a node (PRD §7, backs
+   * `admin_command`). Wraps the device layer's single multiplexed tool: `node`
+   * is the home node or a remote (name / hex-key prefix); `command` must name
+   * one of `meshcore-mcp`'s registered commands (validated server-side);
+   * `params` is the per-command param object (validated against the command's
+   * own Zod schema). `opts.dryRun` returns the synthesized preview without
+   * contacting the device — the same path the §4.3 confirmation flow surfaces
+   * to the approver in M7 (PRD §4.3, §8.4 step 5).
+   *
+   * **No gating here.** The bridge's channel-scoped authority + per-node
+   * policy (PRD §8.3 Layer 2, §8.4) is **M8**; per-call confirmation is **M7**.
+   * This wrapper is the structural transport only — the executor seam and the
+   * later milestones wrap policy around it.
+   */
+  async admin(
+    node: string,
+    command: string,
+    params?: Record<string, unknown>,
+    opts: { dryRun?: boolean } = {},
+  ): Promise<AdminResult> {
+    const args: Record<string, unknown> = { node, command };
+    if (params !== undefined) args.params = params;
+    if (opts.dryRun !== undefined) args.dryRun = opts.dryRun;
+    return this.callStructured<AdminResult>("admin", args);
   }
 
   /**
