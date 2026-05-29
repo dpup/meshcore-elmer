@@ -73,6 +73,36 @@ const CLIENT_VERSION = "0.0.0";
 const TRAFFIC_LIVE_URI = "meshcore://traffic/live";
 
 /**
+ * The canonical uri of `meshcore-mcp`'s `channels` resource (PRD §8.7; plan
+ * §7 "M8"). Read once at startup by the bridge to resolve the configured
+ * `adminChannel` name (or `"#<index>"`) to a numeric `channelIdx`. Like
+ * {@link TRAFFIC_LIVE_URI} this is re-declared here as the one wire string
+ * the bridge needs.
+ */
+const CHANNELS_URI = "meshcore://channels";
+
+/**
+ * One channel slot's shape as returned by `meshcore://channels`. Mirrors
+ * `meshcore-mcp`'s `registerChannels` load shape verbatim — the resource's
+ * `contents[0].text` is a JSON envelope with this array under `channels`.
+ *
+ * (We do not re-export this type — it is consumed only by the
+ * {@link MeshcoreMcpClient.getChannels} wrapper.)
+ */
+export interface ChannelSlot {
+  /** The numeric slot index — the §8 admin gate keys on this. */
+  index: number;
+  /** The display name configured on the channel. */
+  name: string;
+  /**
+   * The channel secret (hex). The bridge does not handle this — the field
+   * is preserved verbatim because the device layer returns it, but the
+   * bridge never reads or routes it.
+   */
+  secret: string;
+}
+
+/**
  * The structured output of `meshcore-mcp`'s `get_recent_traffic` tool: the
  * windowed events plus their count. Shaped to the server's `outputSchema`; the
  * bridge reads `events` and ignores `count` (it has the array).
@@ -256,6 +286,80 @@ export class MeshcoreMcpClient {
     const args: Record<string, unknown> = { target, text };
     if (opts.confirm !== undefined) args.confirm = opts.confirm;
     return this.callStructured<SendMessageResult>("send_message", args);
+  }
+
+  /**
+   * Read `meshcore://channels` — the connected node's configured channel
+   * slots (PRD §8.7). Used **once at startup** by the bridge (M8) to resolve
+   * the configured `adminChannel` name (or `"#<index>"`) to the numeric
+   * `channelIdx` the §8.4 gate compares against the turn's
+   * `ctx.channelIdx`. Fail-closed semantics live in the caller (the
+   * entrypoint): the wrapper just surfaces the channel roster verbatim.
+   *
+   * Returns the parsed `channels` array — `index`, `name`, `secret`. The
+   * bridge consumes only `index`/`name`; `secret` is preserved verbatim
+   * (the device layer's wire shape) but never used.
+   *
+   * Throws if the resource read returns no content, no text block, or
+   * unparseable JSON — the bridge's caller is expected to log + fall back
+   * to "admin channel unresolved" semantics on a throw here.
+   */
+  async getChannels(): Promise<ChannelSlot[]> {
+    if (!this.connected) {
+      throw new Error(
+        "meshcore-mcp client is not connected — call connect() before getChannels().",
+      );
+    }
+    const result = await this.client.readResource({ uri: CHANNELS_URI });
+    const contents = result.contents;
+    if (!Array.isArray(contents) || contents.length === 0) {
+      throw new Error(
+        "meshcore://channels returned no contents",
+      );
+    }
+    const first = contents[0];
+    if (
+      first === undefined ||
+      typeof first !== "object" ||
+      first === null ||
+      typeof (first as { text?: unknown }).text !== "string"
+    ) {
+      throw new Error(
+        "meshcore://channels returned no text block — the resource shape changed unexpectedly",
+      );
+    }
+    const text = (first as { text: string }).text;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `meshcore://channels returned non-JSON content: ${detail}`,
+      );
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      !Array.isArray((parsed as { channels?: unknown }).channels)
+    ) {
+      throw new Error(
+        "meshcore://channels JSON envelope has no `channels` array",
+      );
+    }
+    const raw = (parsed as { channels: unknown[] }).channels;
+    const out: ChannelSlot[] = [];
+    for (const slot of raw) {
+      if (slot === null || typeof slot !== "object") continue;
+      const s = slot as Record<string, unknown>;
+      if (typeof s.index !== "number" || typeof s.name !== "string") continue;
+      out.push({
+        index: s.index,
+        name: s.name,
+        secret: typeof s.secret === "string" ? s.secret : "",
+      });
+    }
+    return out;
   }
 
   /**

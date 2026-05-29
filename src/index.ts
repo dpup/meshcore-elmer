@@ -50,6 +50,10 @@ import {
 import { ManagedAgentSession } from "./agent/managed-session.js";
 import { SYSTEM_PROMPT } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
+import { createAudit } from "./admin/audit.js";
+import type { AdminAuditRecord } from "./admin/audit.js";
+import { withAdminAuthz } from "./admin/index.js";
+import { createAdminPolicy } from "./admin/policy.js";
 import {
   Bridge,
   buildContextFromEvent,
@@ -58,13 +62,12 @@ import {
 import { ConfigError, loadConfig } from "./config.js";
 import {
   LoggingPermissiveConfirmer,
-  defaultClassifier,
   defaultPreviewBuilder,
-  withConfirmation,
 } from "./confirm.js";
 import { createCoalescer } from "./meshcore/coalescer.js";
 import { EventLog } from "./meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
+import type { ChannelSlot } from "./meshcore/mcp-client.js";
 import { createSupervisor } from "./supervisor.js";
 
 /** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
@@ -101,6 +104,43 @@ function parsePriorityKeywords(raw: string | undefined): string[] {
     );
     return [];
   }
+}
+
+/**
+ * Resolve the configured `adminChannel` (a name or a `"#<index>"` literal)
+ * against the channel roster read from `meshcore://channels` (PRD §8.7;
+ * plan §7 "M8"). Matches case-insensitively on the trimmed channel name;
+ * the `"#<index>"` form is parsed directly. Returns the numeric
+ * `channelIdx` on success, or `undefined` on no match — the entrypoint
+ * treats `undefined` as fail-closed (operator authority is never granted).
+ *
+ * Pulled to a top-level function so the rule is testable without booting
+ * the whole entrypoint and so the parsing logic lives next to the docstring
+ * that documents the two forms.
+ */
+export function resolveAdminChannelIdx(
+  configured: string,
+  channels: readonly ChannelSlot[],
+): number | undefined {
+  const trimmed = configured.trim();
+  if (trimmed === "") return undefined;
+  // "#<index>" literal — accept "#3" and "#03"; reject "#abc".
+  if (trimmed.startsWith("#")) {
+    const raw = trimmed.slice(1).trim();
+    if (raw === "") return undefined;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+      return undefined;
+    }
+    // Confirm the index is actually configured. Fail-closed if the operator
+    // names a slot the device doesn't have.
+    const found = channels.find((c) => c.index === parsed);
+    return found === undefined ? undefined : parsed;
+  }
+  // Name match — case-insensitive on trimmed name.
+  const wanted = trimmed.toLowerCase();
+  const found = channels.find((c) => c.name.trim().toLowerCase() === wanted);
+  return found?.index;
 }
 
 /** Structured error log line to stderr. */
@@ -156,38 +196,92 @@ export async function main(): Promise<BootHandles> {
     recordOutcome: recorder.recordOutcome,
   });
 
-  // M7: read the home node's advertised name once at startup — the
-  // {@link defaultClassifier} uses it to identify home-node-targeted
-  // `admin_command` calls (PRD §8.6 — "the home node is an implicit,
-  // always-present entry"). A separate `surveyMesh()` keeps M5's bridge
-  // home-pubkey discovery unchanged (defense-in-depth: both reads happen
-  // off the same in-memory survey on a healthy boot; a partial failure
-  // surfaces through the same `onError`). If the survey fails the bridge
-  // refuses to start — the M7 gate is not optional.
-  logInfo("reading home node identity for M7 gating");
+  // M8: read the home node's advertised name once at startup — the
+  // {@link createAdminPolicy} uses it to match the home node against an
+  // explicit `"home"`/by-name entry in `adminPolicy` (PRD §8.6 — "the home
+  // node is an implicit, always-present entry"). A separate `surveyMesh()`
+  // keeps M5's bridge home-pubkey discovery unchanged.
+  logInfo("reading home node identity for M8 admin gating");
   const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
 
-  // M7: compose the confirmation flow primitive around the M3 facade
-  // executor (PRD §4.3; plan §7 "M7"). The wrap holds gated calls until
-  // the {@link LoggingPermissiveConfirmer} (M7 default — see its docstring)
-  // approves them and surfaces a dry-run preview synthesized from
-  // ADMIN_COMMANDS without contacting the device (PRD §8.4). The wrap
-  // composes *before* the coalescer so dispatch order at a tool call
-  // becomes: refractory check → confirmation check → inner executor.
-  // M8 will layer the channel-scoped authority gate on top by extending
-  // the inner executor or wrapping the classifier; the M7 mechanism is
-  // policy-shaped, not policy-baked.
-  const guardedExecutor = withConfirmation(executor, {
+  // M8: resolve the configured admin channel to a numeric channelIdx by
+  // reading `meshcore://channels` once at startup (PRD §8.7). The
+  // configured value (`config.adminChannel`) is either a channel **name**
+  // (case-insensitive match against the channel roster) or a `"#<index>"`
+  // literal. **Fail-closed**: if the channel cannot be resolved, log to
+  // stderr and continue — operator authority is never granted for any
+  // subsequent turn (the bridge still runs; read-only and autonomous
+  // turns continue working). Don't refuse to start over an admin-channel
+  // misconfiguration — the §15 admin-channel question is still open and
+  // an early ops mistake should not kill the bot.
+  let adminChannelIdx: number | undefined;
+  try {
+    const channels = await mcp.getChannels();
+    adminChannelIdx = resolveAdminChannelIdx(config.adminChannel, channels);
+    if (adminChannelIdx === undefined) {
+      logInfo(
+        `admin channel "${config.adminChannel}" not found in meshcore://channels — ` +
+          `operator authority will NEVER be granted (fail-closed). ` +
+          `Read-only and autonomous-permitted turns continue.`,
+      );
+    } else {
+      logInfo(
+        `admin channel "${config.adminChannel}" resolved to channelIdx=${adminChannelIdx}`,
+      );
+    }
+  } catch (err) {
+    logError(
+      "failed to read meshcore://channels — operator authority will NEVER be " +
+        "granted (fail-closed). Read-only and autonomous-permitted turns continue.",
+      err,
+    );
+  }
+
+  // M8: build the per-node policy from validated `ElmerConfig.adminPolicy`
+  // (PRD §8.6). Fail-closed defaults are inside the policy: an unspecified
+  // tier ⇒ never, a non-allowlisted target ⇒ never, the home node is
+  // implicit with the §8.6 conservative default when not explicitly
+  // configured.
+  const adminPolicy = createAdminPolicy({
+    config: config.adminPolicy,
+    homeNodeName,
+  });
+
+  // M8: durable audit sink — one JSON line per record to **stderr** (stdout
+  // is owned by the MCP subprocess). PRD §8.7: "Every admin tool invocation
+  // produces a durable audit record … rejections are logged too."
+  const audit = createAudit({
+    sink: (rec: AdminAuditRecord) => {
+      process.stderr.write(`meshcore-elmer-audit: ${JSON.stringify(rec)}\n`);
+    },
+    clock,
+  });
+
+  // M8: compose the admin authorization wrap around the M3 facade executor
+  // (PRD §8). M8 **replaces** the M7 `withConfirmation` wrap in the
+  // production chain — this wrap intercepts every `admin_command` call,
+  // classifies tier via `ADMIN_COMMANDS`, resolves §8.4 turn authority,
+  // looks up §8.6 per-node policy, and routes through allow / confirm /
+  // reject paths with an audit record on every outcome. M7's
+  // {@link withConfirmation} module stays (its `Confirmer` /
+  // `PreviewBuilder` / `LoggingPermissiveConfirmer` interfaces are reused
+  // here), but `withConfirmation` itself is no longer wrapped onto the
+  // production executor.
+  const guardedExecutor = withAdminAuthz(executor, {
+    policy: adminPolicy,
+    adminChannelIdx,
+    homeNodeName,
     confirmer: new LoggingPermissiveConfirmer({
       logger: {
         info: (message) => process.stderr.write(`meshcore-elmer: ${message}\n`),
         error: (message, err) => logError(message, err),
       },
     }).confirm,
-    classifier: defaultClassifier({ homeNodeName }),
     previewBuilder: defaultPreviewBuilder(),
+    audit,
+    clock,
     onError: (err) => {
-      logError("confirmation flow error (fail-closed)", err);
+      logError("admin authz flow error (fail-closed)", err);
     },
   });
 
