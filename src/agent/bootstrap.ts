@@ -1,0 +1,148 @@
+/**
+ * Idempotent bootstrap of the three Managed Agents resources the bridge needs:
+ * the **agent** (PRD §6 — model + system prompt + custom tool definitions), the
+ * **environment** (cloud container — required but largely unused since custom
+ * tools do all real work), and the long-lived **session** (PRD §10 — one
+ * session, reattached on restart).
+ *
+ * Each helper is **id-or-create**: if the corresponding id is already in
+ * {@link ElmerConfig} (persisted externally per PRD §10 — "no file write in
+ * M2"), it retrieves and returns it; otherwise it creates the resource and
+ * logs the newly minted id to **stderr** so an operator can persist it back
+ * into the launcher's env for the next start.
+ *
+ * Why pure functions over the SDK client + config (and not part of the
+ * {@link AgentSession} runtime): bootstrap runs once at startup, before any
+ * turn — keeping it separate keeps {@link ManagedAgentSession}'s runtime
+ * surface narrow (just `events.send` + `events.toolRunner`) and lets tests
+ * construct the session adapter without exercising the create/retrieve paths.
+ */
+
+import type Anthropic from "@anthropic-ai/sdk";
+
+import type { ElmerConfig } from "../config.js";
+import type { CustomToolDef } from "./session.js";
+
+/** The agent's human-readable name (PRD §6 — used by humans / dashboards). */
+const AGENT_NAME = "meshcore-elmer";
+/** The environment's human-readable name. */
+const ENVIRONMENT_NAME = "meshcore-elmer-env";
+
+/**
+ * Inputs to {@link ensureAgent}. Carries the bits of {@link ElmerConfig} that
+ * pin the agent shape (model, optional pre-bootstrapped id) plus the registered
+ * custom tools (the agent-facing facade). At M2 callers pass `tools: []`; M3
+ * fills the real registry per PRD §7.
+ */
+export interface EnsureAgentInputs {
+  /** The pinned model (PRD §6 — default `claude-sonnet-4-6`). */
+  model: string;
+  /** Optional pre-bootstrapped agent id (PRD §9.1) — retrieve-only when set. */
+  agentId?: string;
+  /** The custom tools to register on the agent (PRD §7). Empty at M2. */
+  tools: CustomToolDef[];
+  /** Optional system prompt (PRD §6) — drafted at M3, refined at M5. */
+  system?: string;
+}
+
+/**
+ * Idempotently obtain the agent id. If {@link EnsureAgentInputs.agentId} is
+ * supplied, retrieves the agent (so a 4xx surfaces a stale id at startup
+ * rather than at the first turn). Otherwise creates a fresh agent and logs
+ * the new id to stderr — operators persist it back into `ELMER_AGENT_ID`.
+ *
+ * **Never** registers `betaAgentToolset20260401` — custom tools only (PRD §6,
+ * plan §3).
+ */
+export async function ensureAgent(
+  client: Anthropic,
+  inputs: EnsureAgentInputs,
+): Promise<string> {
+  if (inputs.agentId !== undefined) {
+    const existing = await client.beta.agents.retrieve(inputs.agentId);
+    return existing.id;
+  }
+  const created = await client.beta.agents.create({
+    name: AGENT_NAME,
+    model: inputs.model,
+    system: inputs.system ?? null,
+    tools: inputs.tools.map((t) => ({
+      type: "custom" as const,
+      name: t.name,
+      description: t.description,
+      input_schema: t.input_schema as {
+        type: "object";
+        [k: string]: unknown;
+      },
+    })),
+  });
+  process.stderr.write(
+    `meshcore-elmer: created agent ${created.id} — persist as ELMER_AGENT_ID\n`,
+  );
+  return created.id;
+}
+
+/**
+ * Idempotently obtain the environment id. Same retrieve-or-create semantics
+ * as {@link ensureAgent}. The environment is a cloud container required by
+ * Managed Agents — for elmer it is largely unused, but every session needs
+ * one (PRD §6).
+ */
+export async function ensureEnvironment(
+  client: Anthropic,
+  config: Pick<ElmerConfig, "environmentId">,
+): Promise<string> {
+  if (config.environmentId !== undefined) {
+    const existing = await client.beta.environments.retrieve(
+      config.environmentId,
+    );
+    return existing.id;
+  }
+  const created = await client.beta.environments.create({
+    name: ENVIRONMENT_NAME,
+  });
+  process.stderr.write(
+    `meshcore-elmer: created environment ${created.id} — persist as ELMER_ENVIRONMENT_ID\n`,
+  );
+  return created.id;
+}
+
+/**
+ * Inputs to {@link ensureSession}: the (now-bootstrapped) agent + environment
+ * ids and the optional pre-existing session id. The session id is what
+ * "persists conversation history and accumulates the agent's working memory"
+ * (PRD §10) — reattaching across restarts is the whole point.
+ */
+export interface EnsureSessionInputs {
+  /** Resolved agent id from {@link ensureAgent}. */
+  agentId: string;
+  /** Resolved environment id from {@link ensureEnvironment}. */
+  environmentId: string;
+  /** Optional pre-bootstrapped session id — retrieve-only when set (PRD §10). */
+  sessionId?: string;
+}
+
+/**
+ * Idempotently obtain the session id. If `sessionId` is set, reattaches by
+ * retrieving the session (preserving conversation history per PRD §10).
+ * Otherwise creates a new session against the resolved agent + environment
+ * and logs the new id to stderr — operators persist it back into
+ * `ELMER_SESSION_ID`.
+ */
+export async function ensureSession(
+  client: Anthropic,
+  inputs: EnsureSessionInputs,
+): Promise<string> {
+  if (inputs.sessionId !== undefined) {
+    const existing = await client.beta.sessions.retrieve(inputs.sessionId);
+    return existing.id;
+  }
+  const created = await client.beta.sessions.create({
+    agent: inputs.agentId,
+    environment_id: inputs.environmentId,
+  });
+  process.stderr.write(
+    `meshcore-elmer: created session ${created.id} — persist as ELMER_SESSION_ID\n`,
+  );
+  return created.id;
+}
