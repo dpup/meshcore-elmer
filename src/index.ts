@@ -1,40 +1,175 @@
 /**
- * meshcore-elmer entrypoint — the policy / conversation bridge between a MeshCore
- * radio network (reached through `@dpup/meshcore-mcp`) and a Claude Managed
- * Agents session (PRD §1, §3).
+ * meshcore-elmer entrypoint — the production composition (PRD §1, §3; plan §7
+ * "M4").
  *
- * M0 keeps this **deliberately thin**: load and validate the {@link ElmerConfig}
- * (fail fast with a legible {@link ConfigError} to stderr), then construct the
- * production MCP client over a `meshcore-mcp` **stdio subprocess** from
- * `config.mcp.{command,args,env}` and connect it. The bridge proper — ingestion
- * (M1), the agent session (M2), the tool facade / policy / admin gate (M3–M8) —
- * is built in later milestones and wires onto this connected client and the
- * injected `SystemClock`.
+ * Wires the whole stack for real:
  *
- * The `SystemClock` is imported from `@dpup/meshcore-mcp` (the same `Clock`
- * contract the device layer uses) so that every later time-domain component
- * takes its time from one injected clock — never `Date.now()` (plan §4, §5).
+ * 1. Load and validate the {@link ElmerConfig} (fail fast with a legible
+ *    {@link ConfigError} to **stderr** — never stdout; the MCP subprocess
+ *    owns stdout for the JSON-RPC framing).
+ * 2. Construct the production {@link MeshcoreMcpClient} over a `meshcore-mcp`
+ *    **stdio subprocess** from `config.mcp.{command,args,env}` and connect it
+ *    (PRD §3).
+ * 3. Construct the {@link EventLog} on the injected {@link SystemClock} (so
+ *    the M3 `get_recent_activity` read tool and the M5 window provenance
+ *    share one time domain — PRD §9.1, plan §4).
+ * 4. Bootstrap the Managed Agents resources idempotently with
+ *    {@link ensureAgent} / {@link ensureEnvironment} / {@link ensureSession}.
+ *    The {@link SYSTEM_PROMPT} (M3 voice + admin posture) and the seven
+ *    facade tools from {@link createTools} are passed through
+ *    `beta.agents.create` on first run; subsequent runs reattach by id.
+ * 5. Construct the production {@link ManagedAgentSession} adapter (PRD §6,
+ *    §10) over the resolved ids + the tool registry.
+ * 6. Construct the {@link Bridge} (the M4 spine) and {@link Bridge.start} it
+ *    — wires ingestion → trivial 1:1 turn trigger → session → tools.
+ *
+ * The {@link SystemClock} is imported from `@dpup/meshcore-mcp` (the same
+ * `Clock` contract the device layer uses) so every later time-domain
+ * component takes its time from one injected clock — never `Date.now()`
+ * (plan §4, §5).
+ *
+ * ### Logging discipline (PRD §3, plan §5)
+ *
+ * The `meshcore-mcp` subprocess speaks MCP **over stdio** — stdout is its
+ * JSON-RPC framing channel. This entrypoint therefore **never** writes to
+ * `process.stdout`; every diagnostic (`info`, bootstrap notices, fatal
+ * errors) goes to `process.stderr`. The lint rules already forbid
+ * `Date.now()` / global timers in `src/`; the stdout discipline is enforced
+ * here at the only place it could leak (this file).
  */
 
+import Anthropic from "@anthropic-ai/sdk";
 import { SystemClock } from "@dpup/meshcore-mcp";
 import type { Clock } from "@dpup/meshcore-mcp";
 
+import {
+  ensureAgent,
+  ensureEnvironment,
+  ensureSession,
+} from "./agent/bootstrap.js";
+import { ManagedAgentSession } from "./agent/managed-session.js";
+import { SYSTEM_PROMPT } from "./agent/prompt.js";
+import { createTools } from "./agent/tools.js";
+import { Bridge } from "./bridge.js";
 import { ConfigError, loadConfig } from "./config.js";
+import { EventLog } from "./meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
 
+/** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
+function logInfo(message: string): void {
+  process.stderr.write(`meshcore-elmer: ${message}\n`);
+}
+
+/** Structured error log line to stderr. */
+function logError(message: string, err: unknown): void {
+  const detail =
+    err instanceof Error ? err.stack ?? err.message : String(err);
+  process.stderr.write(`meshcore-elmer: ${message}: ${detail}\n`);
+}
+
+/** The handle returned by {@link main} — exposed for graceful shutdown. */
+export interface BootHandles {
+  /** The connected device-layer MCP client. */
+  mcp: MeshcoreMcpClient;
+  /** The injected clock — `SystemClock` in prod. */
+  clock: Clock;
+  /** The running bridge — call `.stop()` to drain. */
+  bridge: Bridge;
+  /** Tear the whole stack down in reverse order. */
+  shutdown(): Promise<void>;
+}
+
 /**
- * Boot the bridge: load config, connect the device layer. Returns the connected
- * MCP client and the injected clock so later milestones can build on top; M0
- * does no further work.
+ * Boot the production stack: config → MCP → bootstrap → session → bridge.
+ *
+ * Returns the live handles plus a `shutdown()` that drains the bridge and
+ * closes the MCP client (the cloud session intentionally persists — PRD §10
+ * "one long-lived session"; the next start reattaches by id).
  */
-export async function main(): Promise<{ mcp: MeshcoreMcpClient; clock: Clock }> {
+export async function main(): Promise<BootHandles> {
   const config = loadConfig();
   const clock: Clock = new SystemClock();
 
+  logInfo("loading config and spawning meshcore-mcp subprocess");
   const mcp = MeshcoreMcpClient.subprocess(config.mcp);
   await mcp.connect();
 
-  return { mcp, clock };
+  // The EventLog is shared: M3's tools read from it (get_recent_activity)
+  // and M1's ingestion writes to it. The bridge wires ingestion → eventLog,
+  // and createTools threads the same instance into the executor.
+  const eventLog = new EventLog(clock);
+
+  // recordOutcome is the bridge's per-turn callback. At M4 the bridge keeps
+  // last-seen for diagnostics; M5 will extend this for refractory / audit.
+  // Bridge.createRecorder() is the chicken-and-egg helper: the M3 tools
+  // close over `recorder.recordOutcome` *now*, and once the bridge is
+  // built we wire it with `recorder.attach(bridge)`. Outcomes recorded
+  // between createTools and attach are buffered and replayed on attach.
+  const recorder = Bridge.createRecorder();
+
+  const { tools, executor } = createTools({
+    mcp,
+    eventLog,
+    recordOutcome: recorder.recordOutcome,
+  });
+
+  // Bootstrap the agent / environment / session idempotently. With all three
+  // ids pre-set in env (ELMER_AGENT_ID / ELMER_ENVIRONMENT_ID / ELMER_SESSION_ID)
+  // this is a triple-retrieve and the session reattaches to its prior
+  // conversation history (PRD §10). On a fresh boot the helpers create the
+  // resources and log the new ids to stderr for the operator to persist.
+  logInfo("bootstrapping Managed Agents agent + environment + session");
+  const anthropic = new Anthropic({ apiKey: config.anthropicApiKey });
+  const agentId = await ensureAgent(anthropic, {
+    model: config.model,
+    agentId: config.agentId,
+    tools,
+    system: SYSTEM_PROMPT,
+  });
+  const environmentId = await ensureEnvironment(anthropic, {
+    environmentId: config.environmentId,
+  });
+  const sessionId = await ensureSession(anthropic, {
+    agentId,
+    environmentId,
+    sessionId: config.sessionId,
+  });
+
+  const session = new ManagedAgentSession({
+    client: anthropic,
+    sessionId,
+    agentId,
+    environmentId,
+    model: config.model,
+    tools,
+  });
+
+  // Build the bridge and start the inbound spine.
+  const bridge = new Bridge({
+    mcp,
+    session,
+    eventLog,
+    executor,
+    clock,
+    onError: (err) => {
+      // Failing turns / ingestion pulls must not tear the bridge down (PRD §3).
+      logError("bridge error (turn or ingestion)", err);
+    },
+  });
+  recorder.attach(bridge);
+
+  logInfo(`starting bridge — sessionId=${sessionId} agentId=${agentId}`);
+  await bridge.start();
+  logInfo("bridge running");
+
+  const shutdown = async (): Promise<void> => {
+    logInfo("shutting down bridge");
+    await bridge.stop();
+    await mcp.close();
+    logInfo("shutdown complete");
+  };
+
+  return { mcp, clock, bridge, shutdown };
 }
 
 // Run when invoked directly (not when imported, e.g. by tests).
@@ -43,8 +178,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     if (err instanceof ConfigError) {
       process.stderr.write(`config error: ${err.message}\n`);
     } else {
-      const detail = err instanceof Error ? err.stack ?? err.message : String(err);
-      process.stderr.write(`fatal: ${detail}\n`);
+      logError("fatal", err);
     }
     process.exitCode = 1;
   });

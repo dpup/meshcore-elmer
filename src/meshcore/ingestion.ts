@@ -21,13 +21,25 @@
  * survivors) to feed the coalescer/agent — so this is the seam they extend, not
  * replace.
  *
+ * **M4 extension.** M4 needed the bridge to see each filter survivor as it
+ * arrives (so it can drive a trivial 1:1 turn trigger; the real coalescer is
+ * M5). The chosen approach is **(b)**: extend `startIngestion` with an
+ * optional {@link IngestionOptions.onRelevantEvent} tap, fired after each
+ * survivor is appended to the {@link EventLog} (per event, not per batch).
+ * (a) — consuming the pipeline and tapping a separate listener — would have
+ * required either a second subscribe or replumbing the subscription routing.
+ * The tap is post-`record` so the bridge sees the same ordering the
+ * event-log holds, and the dedupe set is the single arbiter (no re-dedupe in
+ * the bridge). Tap errors are isolated through `onError` so one bad listener
+ * cannot tear down ingestion.
+ *
  * Time is the injected `Clock` throughout (the {@link EventLog}'s), never
  * `Date.now()` (plan §4, §5). The client's notify-then-pull dedupe is by `id`,
  * and the event log dedupes by `id` again — belt-and-braces, so an overlapping
  * pull or a re-delivered notification can never double-record (plan §7 "Dedupe").
  */
 
-import type { Clock } from "@dpup/meshcore-mcp";
+import type { Clock, TrafficEvent } from "@dpup/meshcore-mcp";
 
 import { filterRelevant } from "./filter.js";
 import { EventLog } from "./eventlog.js";
@@ -43,7 +55,16 @@ export interface IngestionOptions {
   client: MeshcoreMcpClient;
   /** The injected clock the {@link EventLog} stamps/queries on (PRD §9.1). */
   clock: Clock;
-  /** Optional {@link EventLog} tuning (e.g. `capacity`). */
+  /**
+   * Optional **existing** {@link EventLog} instance to record into — the M4
+   * seam (plan §7 "M4"). The bridge constructs the log itself so the M3 tool
+   * facade (`createTools({ eventLog })`) and the ingestion path share **one**
+   * instance: the same events the agent reads through `get_recent_activity`
+   * are the same events the bridge's turn trigger sees. M1 callers omit
+   * this and `startIngestion` constructs a fresh log.
+   */
+  log?: EventLog;
+  /** Optional {@link EventLog} tuning (e.g. `capacity`) — used only when {@link log} is omitted. */
   eventLog?: EventLogOptions;
   /**
    * Optional hook for ingestion errors (a failed pull or a downstream throw),
@@ -51,6 +72,17 @@ export interface IngestionOptions {
    * (the bridge / entrypoint) so this module stays I/O-free.
    */
   onError?: (err: unknown) => void;
+  /**
+   * Optional per-event tap fired **after** each survivor of the relevance
+   * filter is appended to the {@link EventLog} (in arrival order, deduped at
+   * the client). This is the seam M4's bridge taps to drive its turn trigger
+   * (a trivial 1:1 at M4; the real coalescer at M5) without re-implementing
+   * the subscribe / dedupe / filter pipeline. M1 callers ignore it.
+   *
+   * Exceptions thrown from this callback are routed through `onError` and do
+   * not tear down the subscription — the next event still flows.
+   */
+  onRelevantEvent?: (event: TrafficEvent) => void | Promise<void>;
 }
 
 /** The running ingestion pipeline plus its handles (returned by {@link startIngestion}). */
@@ -79,12 +111,25 @@ export interface Ingestion {
 export async function startIngestion(
   opts: IngestionOptions,
 ): Promise<Ingestion> {
-  const eventLog = new EventLog(opts.clock, opts.eventLog);
+  const eventLog = opts.log ?? new EventLog(opts.clock, opts.eventLog);
+
+  const onRelevantEvent = opts.onRelevantEvent;
+  const onError = opts.onError;
 
   const subscription: TrafficSubscription = await opts.client.subscribeTraffic(
-    (events) => {
+    async (events) => {
       for (const event of filterRelevant(events)) {
         eventLog.record(event);
+        if (onRelevantEvent !== undefined) {
+          // Isolate the tap so one bad listener never tears down ingestion.
+          // The bridge (M4+) uses this seam to drive its turn trigger; an
+          // upstream failure there must not stop subsequent events flowing.
+          try {
+            await onRelevantEvent(event);
+          } catch (err) {
+            if (onError !== undefined) onError(err);
+          }
+        }
       }
     },
     opts.onError,
