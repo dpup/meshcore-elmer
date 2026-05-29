@@ -1,8 +1,20 @@
 # meshcore-elmer — MeshCore Node Administrator Agent
 
-**Design doc · v0.7**
-**Status:** Draft for implementation
+**Design doc · v0.8**
+**Status:** Ready for implementation
 **Audience:** Coding agent (Claude Code) implementing the new `meshcore-elmer` project.
+
+> **v0.8 — reconciled against the built prerequisites.** `@dpup/meshcore-ts`,
+> `@dpup/meshcore-sim`, and `@dpup/meshcore-mcp` are now built and published, so
+> the device boundary this spec previously deferred is pinned to the real
+> `meshcore-mcp` surface (v0.1.x). The substantive changes: the inbound event is
+> the real `TrafficEvent` (§9.2), the admin facade adopts `meshcore-mcp`'s
+> enumerated commands and five-tier risk model (§8), live traffic is consumed
+> notify-then-pull (§4.1), and an injectable `AgentSession` seam (§9.3) makes the
+> whole bridge testable offline against the sim. The orchestrator is committed to
+> **Claude Managed Agents** (Appendix A's Hermes variant is retained as a
+> documented, un-built alternative). The companion execution plan
+> (`2026-05-29-execution-plan.md`) turns this into a buildable sequence.
 
 ---
 
@@ -74,29 +86,37 @@ behind the MCP boundary.
 
 ```
                  Tailscale tailnet
-  ┌───────────────┐                  ┌──────────────────────────────────┐
-  │ MeshCore home │◄──── TCP :5000 ──►│  Fargate service (VPC)           │
-  │ node          │   inbound events  │                                  │
-  │ companion_    │                   │  ┌────────────────────────────┐  │
-  │ radio_wifi    │                   │  │ meshcore-mcp — device layer│  │
-  └───────┬───────┘                   │  │ holds the MeshCore conn.   │  │
-          │ LoRa mesh                 │  └─────────────┬──────────────┘  │
-          ▼                           │     MCP (local subprocess)       │
-  ┌───────────────┐                   │  ┌─────────────┴──────────────┐  │
-  │ remote nodes  │                   │  │ meshcore-elmer bridge           │  │
-  │ (repeaters,   │                   │  │  MCP client · filter ·     │  │
-  │  room servers)│                   │  │  coalescer · tool execs ·  │  │
-  └───────────────┘                   │  │  admin authz · session mgr │  │
-                                       │  └─────────────┬──────────────┘  │
-                                       └────────────────┼─────────────────┘
-                                                          │ HTTPS / SSE
-                                                          ▼
+  ┌───────────────┐                   ┌──────────────────────────────────┐
+  │ MeshCore home │◄──── TCP :5000 ───►│  Fargate service (VPC)           │
+  │ node          │   inbound events   │                                  │
+  │ companion_    │                    │  ┌────────────────────────────┐  │
+  │ radio_wifi    │                    │  │ meshcore-mcp — device layer │  │
+  └───────┬───────┘                    │  │ holds the MeshCore conn.    │  │
+          │ LoRa mesh                  │  └──────────────┬─────────────┘  │
+          ▼                            │   MCP over stdio (subprocess)    │
+  ┌───────────────┐                    │  ┌──────────────┴─────────────┐  │
+  │ remote nodes  │                    │  │ elmer bridge               │  │
+  │ (repeaters,   │                    │  │  MCP client · filter ·     │  │
+  │  room servers)│                    │  │  coalescer · tool execs ·  │  │
+  └───────────────┘                    │  │  admin authz · session mgr │  │
+                                       │  └──────────────┬─────────────┘  │
+                                       └─────────────────┼────────────────┘
+                                                         │ HTTPS / SSE
+                                                         ▼
                                        ┌──────────────────────────────────┐
                                        │ Claude Managed Agents (cloud)     │
                                        │  agent: Sonnet 4.6 · long-lived   │
                                        │  session · custom tools only      │
                                        └──────────────────────────────────┘
 ```
+
+In production `meshcore-mcp` runs as a **local subprocess** the bridge spawns and
+speaks MCP to over stdio (`StdioClientTransport` → the `meshcore-mcp` binary). In
+tests the same server is embedded **in-process** — `createServer({ service })`
+from `@dpup/meshcore-mcp` linked to the bridge's MCP `Client` over the SDK's
+`InMemoryTransport`, with the `MeshService` backed by a `@dpup/meshcore-sim`
+world and a `SimClock`. Nothing in the bridge above the MCP client knows which
+wiring it got — the seam the offline test strategy hangs on (execution plan §4).
 
 ### Component responsibilities
 
@@ -130,11 +150,18 @@ chosen design. Noted here only as a fallback.
 
 ### 4.1 Inbound: mesh activity → agent
 
-1. `meshcore-mcp` delivers an inbound event (incoming message, advert, telemetry,
-   status) over its live-traffic subscription; the bridge is subscribed.
+1. The bridge subscribes to `meshcore://traffic/live`. `meshcore-mcp` is
+   **notify-then-pull**: a new event fires one `notifications/resources/updated`
+   carrying only the uri — *not* the payload. On each notification the bridge
+   pulls the new `TrafficEvent`s (§9.2) by calling `get_recent_traffic` with a
+   `since` cursor and **dedupes by the monotonic `id`** (`"evt-N"`). The cursor
+   is the last-seen `id`/`at`; dedupe-by-id is robust whether the underlying
+   clock is wall-clock (prod) or virtual (sim). A startup read seeds the cursor.
 2. The bridge's **relevance filter** decides — using fixed rules, *no LLM call* —
-   whether the event warrants the agent. It drops routine noise (beacons,
-   unrelated channel chatter, telemetry below thresholds).
+   whether the event warrants the agent. It keys off the event's structural
+   provenance: drop `advert` / `raw` / `channelData` and any `direction: "out"`
+   self-echo (§5.4); keep decrypt-verified `contact` and `channel` messages,
+   subject to per-channel interest. Routine noise never reaches the agent.
 3. A relevant event is appended to the **event log** with immutable provenance
    metadata (§7) and handed to the **coalescer** (§5), not the agent directly.
 4. When the coalescer's window closes, the bridge sends one `user.message` event
@@ -157,13 +184,16 @@ Default cadence: **every 15 minutes**. This is a cost and noise lever — see §
 
 ### 4.3 Confirmation flow
 
-On-air and destructive tool calls (`send_mesh_message`, `set_radio_config` on the
-home node) are gated by a **permission policy**. When the agent calls a gated
-tool, the bridge holds the call, surfaces it for approval (initial implementation:
-log + manual approve via a control channel; later: auto-approve within policy
-bounds), and only then executes.
+On-air and state-changing tool calls (`send_mesh_message`, and home-node
+`config`/`destructive`-tier `admin_command` such as `set-radio`) are gated by a
+**permission policy**. When the agent calls a gated tool, the bridge holds the
+call, surfaces it for approval (initial implementation: log + manual approve via
+a control channel; later: auto-approve within policy bounds), and only then
+executes. For `admin_command`, the surfaced approval includes the `dryRun: true`
+preview `meshcore-mcp` synthesizes for the command.
 
-Remote administration of other nodes has its own authorization model — see §8.
+Remote administration of other nodes shares this confirmation flow but adds the
+admin-channel authority model on top — see §8.
 
 ---
 
@@ -232,9 +262,12 @@ parsed from free text.
 Distinct from inbound debounce: after the bot transmits on a thread, a per-thread
 cooldown (`REFRACTORY`) must elapse before it can transmit there again. This
 bounds the bot's share of airtime and breaks feedback loops (bot reply → human
-reply → bot reply). Pair it with hard **self-echo suppression**: filter the bot's
-own public key from inbound events, and treat recently bot-touched threads with
-extra reluctance.
+reply → bot reply). Pair it with hard **self-echo suppression**, two layers
+deep: drop any event with `direction: "out"` (the bridge records its own
+transmissions in the same buffer), *and* drop any event whose `sender` matches
+the home node's own public key — matched as a **hex prefix**, since `sender` may
+arrive as a `pubKeyPrefix` rather than the full key (§9.2). Treat recently
+bot-touched threads with extra reluctance.
 
 ### 5.5 Priority lane
 
@@ -259,7 +292,10 @@ default posture is patient and quiet; the exception is fast.
 
 Created once via the Managed Agents API and referenced by ID.
 
-- **Model:** `claude-sonnet-4-6`.
+- **Model:** `claude-sonnet-4-6` — the current Sonnet, and what the §13 cost
+  estimate assumes. `claude-opus-4-7` is available if the reasoning load proves
+  to need it, at higher token cost; revisit only if the field shows Sonnet
+  struggling with the reply decision.
 - **Environment:** Anthropic-managed cloud container (default). The container is
   largely unused — all real work is custom tools — but an environment is required.
 - **Tools:** custom tools only (§7, §8). Do **not** enable `agent_toolset_20260401`
@@ -267,6 +303,22 @@ Created once via the Managed Agents API and referenced by ID.
   tools.
 - **Beta header:** all Managed Agents requests require `managed-agents-2026-04-01`.
   The SDK sets this automatically.
+
+> **SDK surface — verified.** Confirmed against `@anthropic-ai/sdk@0.100.1`
+> (`latest` as of 2026-05-29): the Managed Agents surface is present and matches
+> this design — `client.beta.agents` (+ `.versions`), `client.beta.environments`,
+> and `client.beta.sessions`, all sending the `managed-agents-2026-04-01` beta
+> header automatically. A turn maps directly onto the SDK (§9.3): deliver the
+> coalesced window with `beta.sessions.events.send(sessionId, { events: [{ type:
+> "user.message", content: [{ type: "text", text }] }] })`, then run the turn
+> with `beta.sessions.events.toolRunner(sessionId, { tools })` — an async-iterable
+> that dispatches each `agent.custom_tool_use` to the bridge's handlers and posts
+> the `user.custom_tool_result` back (the session sits idle, unbilled, awaiting
+> the result — confirming §10's "idle is free"). The built-in
+> `betaAgentToolset20260401` is exactly what we **omit** (custom tools only).
+> **Action for M0/M2:** pin `@anthropic-ai/sdk` to a known-good `^0.100` and add a
+> single live smoke test; the `AgentSession` seam (§9.3) still quarantines the
+> dependency behind one adapter.
 
 ### System prompt (draft)
 
@@ -294,7 +346,9 @@ Created once via the Managed Agents API and referenced by ID.
 > - You maintain memory across interactions; reference prior context rather than
 >   re-deriving it.
 
-Refine the prompt against the maintainer's writing-style guide during M3.
+The prompt is drafted at M3 (when the tools it references exist) and refined
+against the maintainer's writing-style guide at M5, alongside the conversation
+policy it must speak to.
 
 The full prompt is maintained as a separate artifact. Beyond the principles above
 it defines the agent's **voice**: a lowercase resting register, with hard
@@ -305,44 +359,62 @@ temperament.
 
 ---
 
-## 7. Custom tool contracts (home node)
+## 7. Custom tool contracts (the agent-facing facade)
 
 These are the tools the **agent** sees — a gated, policy-aware facade. The bridge
 executes them: each handler applies any gating or policy and then delegates to
-`meshcore-mcp` (the device layer). Tool definitions follow the Managed Agents
-custom-tool schema (JSON Schema input). The handler column names the underlying
-`meshcore-mcp` operation; see the `meshcore-mcp` spec for its surface.
+`meshcore-mcp` (the device layer) over the MCP client. Tool definitions follow
+the Managed Agents custom-tool schema (JSON Schema input). The handler column
+names the underlying `meshcore-mcp` tool/resource (the surface pinned in §9.2);
+its full reference is `@dpup/meshcore-mcp`'s `docs/api.md`.
+
+The facade is deliberately **not** a 1:1 pass-through of `meshcore-mcp`'s tools.
+It is the narrower, agent-shaped subset, with the policy layer (gating, admin
+authority) wrapped around it. The agent never sees `meshcore-mcp`'s tools
+directly.
 
 | Tool | Input | Bridge handler | Gated? |
 |---|---|---|---|
 | `get_node_status` | none | `meshcore-mcp` `get_node_health` (home node) | no |
 | `get_contacts` | none | `meshcore-mcp` `survey_mesh` / `meshcore://contacts` | no |
-| `get_recent_activity` | `since` (ISO ts) | recent messages/adverts from the event log | no |
+| `get_recent_activity` | `since` (relative duration like `"30m"`, preferred; or ISO ts) | recent messages/adverts from the event log; mirrors `meshcore-mcp` `get_recent_traffic` | no |
 | `get_telemetry` | `contact` | `meshcore-mcp` `get_node_health` for the contact's node | no |
 | `send_mesh_message` | `target` (contact pubkey or channel), `text` | `meshcore-mcp` `send_message` | **yes** |
-| `set_radio_config` | freq / bw / sf / cr fields | `meshcore-mcp` `admin` (config command, home node) | **yes** |
+| `admin_command` | `target_node`, `command`, `params?` | `meshcore-mcp` `admin` — authority-gated by tier + turn context (§8) | **yes** |
 | `report_outcome` | `decision` (reply/ignore/hold), `reason` | bridge records the turn decision (§5.3); no device action | no |
 
-`report_outcome` is a control tool, not a device tool: the agent must call it
-exactly once at the end of every turn as the structured terminator for the
-conversation policy.
+`report_outcome` is a **control tool, not a device tool**: it never touches
+`meshcore-mcp`. The agent must call it exactly once at the end of every turn as
+the structured terminator for the conversation policy (§5.3).
 
-Remote administration tools — for nodes *other* than the home node — are a
-separate privilege domain and are defined in §8.
+`admin_command` is the **single** state-changing administration facade and covers
+the home node too — the spec's earlier separate `set_radio_config` collapses into
+`admin_command(target_node = <home>, command = "set-radio", params = {…})`,
+since `meshcore-mcp` already models radio config as a `config`-tier `admin`
+command with a home path. Its authority model — including the home node's own
+entry on the per-node policy table — is §8. Channel slot management
+(`set_channel` / `delete_channel`) exists in `meshcore-mcp` but is **out of scope
+for v1** and is not surfaced to the agent.
 
 Notes:
 
+- **Two senses of "confirm" — do not conflate.** `meshcore-mcp`'s `send_message`
+  has a `confirm` flag meaning *wait for the delivery ack and report round-trip*.
+  That is unrelated to the bridge's §4.3 **confirmation flow** (human approval of
+  a gated call). The facade may pass `confirm` through for delivery reporting; it
+  is never the authorization gate.
 - The **event log** (`eventlog.ts`) keeps a rolling record of recent mesh events,
-  fed by the `meshcore-mcp` live-traffic subscription. Each entry carries
-  **immutable provenance**: a message id, sender public key,
-  channel id, decrypt-verified flag, RSSI/SNR, and timestamp. This log serves
-  `get_recent_activity` and supplies the provenance tags on coalesced windows
-  (§5.2). The channel of a triggering window is also what establishes the **turn
-  context** the §8 admin tools check against.
+  fed by the live-traffic pull (§4.1). Each entry is a `TrafficEvent` (§9.2)
+  carrying **immutable provenance**: the monotonic `id`, `sender` (hex prefix or
+  full key), `channelIdx`, `kind`, `decryptVerified` flag, RSSI/SNR, and the
+  injected-clock `at`. This log serves `get_recent_activity` and supplies the
+  provenance tags on coalesced windows (§5.2). The `channelIdx` of a triggering
+  window is what establishes the **turn context** the §8 admin gate checks
+  against.
 - Tool inputs and outputs must be JSON-serializable and compact. Summarize large
   results rather than dumping raw frames.
 - Read tools (`get_*`) never transmit on the air; only `send_mesh_message` and
-  `set_radio_config` do.
+  `admin_command` do (and `meshcore-mcp`'s `trace_path`, if later surfaced).
 
 ---
 
@@ -395,69 +467,112 @@ channel whose shared secret is held only by authorized operators.
 ### 8.4 Mechanism: turn-scoped channel authority
 
 The agent never sees admin passwords. It calls admin tools by **node identity**;
-node admin credentials live in `meshcore-mcp`'s configuration, applied by
-`meshcore-mcp` when it performs the remote login. Passwords stay out of the
-context window, the session transcript, the bridge, and logs — neither the agent
-nor the bridge ever handles them.
+node admin credentials live in `meshcore-mcp`'s configuration (its
+`MESHCORE_NODE_PASSWORDS` / `MESHCORE_LOGIN_PASSWORD`, or their `*_FILE`
+variants), applied by `meshcore-mcp`'s `CredentialsProvider` when it performs the
+remote login. Passwords stay out of the context window, the session transcript,
+the bridge, and logs — neither the agent nor the bridge ever handles them. This
+is exactly the division `meshcore-mcp` already implements; the bridge adds only
+the authority gate on top.
 
-The bridge maintains, for each agent turn, a **turn context**: the channel of the
-coalesced window that opened the turn (windows are per-thread, so exactly one
-channel), or `autonomous` for scheduled check-ins that have no triggering message.
+The bridge maintains, for each agent turn, a **turn context** describing the
+thread that opened it (windows are per-thread, so exactly one): its `kind`
+(`channel` / `contact` / `autonomous`), the `channelIdx` for a channel window,
+and whether it was `decryptVerified`. `autonomous` is the scheduled check-in with
+no triggering message. See `TurnContext` in §9.3.
 
-Admin tool signature:
+Admin facade signature:
 
 ```
-admin_command(target_node: string, command: string)
+admin_command(target_node: string, command: string, params?: object)
 ```
 
-No authorization parameter — the bridge already knows the turn's channel; there is
-nothing for the agent to assert or fabricate.
+`command` must name one of `meshcore-mcp`'s enumerated `admin` commands; `params`
+matches that command's schema. No authorization parameter — the bridge already
+knows the turn's channel; there is nothing for the agent to assert or fabricate.
 
 Tool handler algorithm:
 
-1. **Target check.** `target_node` must be on the static admin node allowlist.
-   Otherwise reject.
-2. **Tier classification.** Classify `command` into a tier (§8.5).
+1. **Target check.** `target_node` must be on the static admin node allowlist
+   (the home node is an implicit, always-present entry — see §8.6). Otherwise
+   reject.
+2. **Tier classification — local, no device round-trip.** Look the command up in
+   `ADMIN_COMMANDS` (imported from `@dpup/meshcore-mcp`) and read its `RiskTier`
+   (`read | benign | config | sensitive | destructive`). An unknown command is
+   rejected here with the valid list. The tier is statically known from the
+   command name, so classification never contacts the device.
 3. **Authority from turn context.**
-   - Turn context channel is the admin channel (decrypt-verified) → **operator
-     authority**.
-   - Turn context is `autonomous` → **autonomous authority**.
-   - Any other channel → **no authority** → reject.
-4. **Policy check.** Look up the per-node policy (§8.6): is `(tier, authority)`
-   permitted for `target_node`?
+   - `kind === "channel"` **and** `channelIdx === adminChannelIdx` **and**
+     `decryptVerified` → **operator authority**.
+   - `kind === "autonomous"` → **autonomous authority**.
+   - Anything else — a public/other channel, a DM (`kind === "contact"`), or an
+     unverified admin-channel datagram — → **no authority** → reject.
+4. **Policy check.** Look up the per-node policy (§8.6): is this `RiskTier`
+   permitted for `target_node` under this authority?
 5. **Execute or confirm.** If permitted outright, the handler calls
-   `meshcore-mcp`'s `admin` tool. If permitted-with-confirmation, route through
-   the confirmation flow (§4.3) first.
+   `meshcore-mcp`'s `admin` tool (`admin(target_node, command, params)`). If
+   permitted-with-confirmation, route through the confirmation flow (§4.3) first
+   — using `admin`'s `dryRun: true` to surface the synthesized preview for the
+   approver. If rejected, return a brief reason to the agent.
 6. **Audit.** Record the call and outcome — including rejections — per §8.7.
+
+Note the clean division of labor: `meshcore-mcp`'s `admin` is **ungated** — it
+classifies, validates, injects credentials, and dispatches, but enforces no
+channel policy. The admin-channel gate (Layer 2, §8.3) is **entirely the
+bridge's**, applied before the `admin` call is ever made.
 
 ### 8.5 Command tiers
 
-| Tier | Examples | Risk |
+The bridge does **not** invent its own tier taxonomy — it adopts the five
+`RiskTier`s `meshcore-mcp` already assigns to each enumerated command, so the
+classification is the device layer's single source of truth (`ADMIN_COMMANDS`)
+rather than a parallel table that can drift. The 16 commands as shipped in
+`meshcore-mcp` v0.1.x:
+
+| `RiskTier` | Commands (scope) | Risk |
 |---|---|---|
-| **Read / diagnostic** | stats, config dump, neighbor table | Low. No air-side state change. |
-| **Reversible disruption** | reboot | Medium. Brief outage. |
-| **Configuration** | radio params, frequency, routing | High. A wrong frequency or spreading factor can take the node off the mesh — potentially severing your only path to reach and fix it. |
-| **Irreversible** | change admin password, factory reset, firmware | Severe. Should not be agent-driven. |
+| **read** | *(none in the `admin` set — node queries are the `get_*` read tools)* | None on air. |
+| **benign** | `advert`, `sync-time` (home+remote); `log-start`, `log-stop` (remote) | Low. Airtime / housekeeping, no destructive state change. |
+| **config** | `set-tx-power`, `set-radio`, `set-name`, `set-location` (home+remote); `set-repeat`, `set-dutycycle` (remote) | High. A wrong frequency, SF, or `set-repeat off` can take the node off the mesh — potentially severing your only path to reach and fix it. |
+| **sensitive** | `set-admin-password`, `set-permission` (remote) | Severe. Touches credentials / access control; `set-admin-password` is `secret` (never retained). |
+| **destructive** | `reboot` (home+remote); `log-erase`, `clear-stats`, `remove-neighbor` (remote) | Medium–high. Brief outage (`reboot`) or irreversible data loss (the `log`/`stats` erases). |
+
+Two consequences worth stating: `meshcore-mcp` exposes **no** factory-reset or
+firmware command, so those §15 "irreversible" worries are simply not in the
+surface; and `reboot` is classed `destructive`, not a softer "reversible
+disruption" — the per-node policy (§8.6) is keyed on these five tiers exactly.
 
 ### 8.6 Per-node policy
 
-Each allowlisted node has a policy mapping `tier → required authority`, one of:
-`autonomous`, `operator`, `operator + confirm`, `never`.
+Each allowlisted node has a policy mapping each `RiskTier` (§8.5) to a
+**required authority**, one of: `autonomous`, `operator`, `operator + confirm`,
+`never`. Resolution at step 4 of §8.4: the call is permitted iff the turn's
+authority **meets or exceeds** the tier's requirement (`autonomous` calls satisfy
+an `operator` requirement only if the policy says `autonomous`; an `operator`
+turn satisfies `autonomous`/`operator`; `operator + confirm` additionally routes
+through §4.3; `never` always rejects).
 
-Example:
+Example (a remote repeater you solely own):
 
 ```
 node "rocky-ridge":
-  read:         autonomous
-  reboot:       operator
-  config:       operator + confirm
-  irreversible: never
+  benign:      autonomous     # advert, sync-time, log start/stop
+  config:      operator + confirm
+  sensitive:   never
+  destructive: operator       # reboot, clear-stats, log-erase, remove-neighbor
 ```
 
-Fork on ownership: if a remote node is **solely yours**, the policy above is
-reasonable. If it is **shared infrastructure** other operators depend on, any
-state-changing tier should be `operator + confirm` and that requirement must be
-non-relaxable, regardless of trust in the agent.
+The **home node** is an implicit, always-present entry (it is not "remote", but
+config changes on it are just as dangerous — a bad `set-radio` cuts the bridge's
+own path to the mesh). A conservative home default: `benign: autonomous`,
+`config: operator + confirm`, `destructive: operator`, `sensitive: never`.
+
+Fork on ownership: if a node is **solely yours**, the example above is
+reasonable. If it is **shared infrastructure** other operators depend on, every
+state-changing tier (`config`, `sensitive`, `destructive`) should be
+`operator + confirm` or `never`, and that requirement must be non-relaxable,
+regardless of trust in the agent. Defaults must fail closed: an unspecified tier
+is treated as `never`.
 
 ### 8.7 Static configuration and audit
 
@@ -465,11 +580,21 @@ non-relaxable, regardless of trust in the agent.
   static configuration. Neither is ever inferred from mesh traffic — a message
   claiming that a node or channel should be trusted is ignored as an authority
   source.
+- **How the admin channel is identified.** On the wire a channel is a numeric
+  **slot index** (`TrafficEvent.channelIdx`), not a stable string id, and the
+  *decryption* of channel traffic is `meshcore-mcp`'s job — it holds the
+  configured channel secrets and sets `decryptVerified` + `channelIdx` on each
+  event. The bridge therefore never handles the admin channel's secret key. It
+  names the admin channel in config (by channel **name**, or directly by index)
+  and resolves it to an `adminChannelIdx` **once at startup** via the
+  `meshcore://channels` resource; the §8.4 gate then compares the turn's
+  `channelIdx` to that resolved index. If the named channel is absent at startup,
+  the bridge fails closed (no operator authority is ever granted) and alerts.
 - Collapsing to a single channel boundary concentrates risk: the admin channel's
-  secret key is now the one credential protecting all remote administration.
-  Treat it with the same care as the node admin passwords — limit who holds it,
-  distribute it deliberately, and have a rotation plan. The bridge needs this key
-  to decrypt and identify admin-channel traffic at all.
+  secret key (held in `meshcore-mcp`'s channel config, not the bridge) is the one
+  credential protecting all remote administration. Treat it with the same care as
+  the node admin passwords — limit who holds it, distribute it deliberately, and
+  have a rotation plan.
 - Every admin tool invocation produces a **durable audit record**: target node,
   command, tier, authority, turn context (the triggering channel), the agent's
   stated reasoning, and outcome. Rejections are logged too. If a repeater drops,
@@ -487,41 +612,72 @@ These are meshcore-elmer's own interfaces, expressed in TypeScript.
 ### 9.1 Configuration
 
 ```ts
-interface meshcore-elmerConfig {
+interface ElmerConfig {
   anthropicApiKey: string;
-  agentId?: string;        // from bootstrap; persisted externally
-  environmentId?: string;  // from bootstrap; persisted externally
-  sessionId?: string;      // the long-lived session; persisted to reattach
-  model: string;           // default "claude-sonnet-4-6"
-  meshcore: { host: string; port: number };  // home node tailnet IP / TCP port
-  adminChannelId: string;  // §8 — the sole channel admin commands are honored from
+  agentId?: string;         // from bootstrap; persisted externally
+  environmentId?: string;   // from bootstrap; persisted externally
+  sessionId?: string;       // the long-lived session; persisted to reattach
+  model: string;            // default "claude-sonnet-4-6"
+
+  // The meshcore-mcp subprocess: how the bridge launches the device layer.
+  // command/args spawn the `meshcore-mcp` binary; env carries the device
+  // transport (MESHCORE_HOST/PORT — the home node's tailnet IP / TCP port,
+  // 5000 default) and the credentials/channel secrets meshcore-mcp owns. The
+  // bridge passes these through; it never reads node passwords or channel keys.
+  mcp: { command: string; args: string[]; env: Record<string, string> };
+
+  // §8 — the sole channel admin commands are honored from. Named here (by
+  // channel name, or "#<index>"); resolved to a numeric channelIdx at startup
+  // via meshcore://channels. The home node's public key, used for self-echo
+  // suppression (§5.4), is read at startup from get_node_status.
+  adminChannel: string;
+
+  // §8.6 — static admin node allowlist and per-node tier→authority policy.
+  adminPolicy: Record<string, Partial<Record<RiskTier, Authority>>>;
 }
+
+type Authority = "autonomous" | "operator" | "operator+confirm" | "never";
+// RiskTier is imported from @dpup/meshcore-mcp (§8.5).
 ```
 
 ### 9.2 MeshCore device boundary
 
-The device boundary is the **`meshcore-mcp` server** — its tool and resource
-surface is specified separately (see the `meshcore-mcp` spec) and is not restated
-here. `meshcore-elmer` is an MCP client of it.
+The device boundary is the **`meshcore-mcp` server** — its full tool and resource
+surface is `@dpup/meshcore-mcp`'s `docs/api.md`, not restated here. `meshcore-elmer`
+is an MCP client of it, and additionally **imports its published types and the
+`ADMIN_COMMANDS` registry** (`@dpup/meshcore-mcp` is an npm package) for
+compile-time types and local tier classification (§8.4) — it does not redefine
+device shapes.
 
-The one device-side shape `meshcore-elmer` pins is the inbound event it receives from
-`meshcore-mcp`'s live-traffic subscription — its provenance fields are
-load-bearing for the coalesced-window tags (§5.2) and the admin channel gate (§8):
+The one device-side shape this spec pins is the inbound event the bridge consumes
+(by pulling `get_recent_traffic` after a live-traffic notification, §4.1). It is
+`meshcore-mcp`'s **`TrafficEvent`**, imported verbatim — its provenance fields are
+load-bearing for the coalesced-window tags (§5.2), the self-echo suppression
+(§5.4), and the admin-channel gate (§8). The shape (do **not** redeclare it):
 
 ```ts
-// An inbound mesh event, as delivered by the meshcore-mcp live-traffic
-// subscription and consumed by the coalescer and event log.
-interface MeshEvent {
-  messageId: string;
-  senderPublicKey: string;
-  channelId: string;
-  decryptVerified: boolean;
-  text: string;
-  rssi?: number;
-  snr?: number;
-  receivedAtIso: string;
-}
+import type { TrafficEvent, TrafficKind } from "@dpup/meshcore-mcp";
+
+// TrafficKind = "contact" | "channel" | "channelData" | "advert" | "raw"
+// interface TrafficEvent {
+//   id: string;               // monotonic, e.g. "evt-1" — the dedupe cursor (§4.1)
+//   at: number;               // injected-clock ms, NOT an ISO string
+//   kind: TrafficKind;        // structural provenance axis (drives the filter §4.1)
+//   decryptVerified: boolean; // structural: true only for contact/channel
+//   channelIdx?: number;      // slot index, channel-scoped events only — §8 gate
+//   sender?: string;          // hex pubKeyPrefix OR full publicKey, where known
+//   text?: string;            // verified messages only
+//   rssi?: number;
+//   snr?: number;
+//   direction?: "in" | "out"; // "out" = a message WE sent — the self-echo (§5.4)
+// }
 ```
+
+The shift from the v0.7 sketch (a `MeshEvent` with required `senderPublicKey`,
+string `channelId`, and `receivedAtIso`) is real and load-bearing: `sender`,
+`channelIdx`, and `text` are **optional**; channel identity is a **numeric**
+slot index; time is **injected-clock ms**; and `kind` / `direction` (absent from
+the sketch) are exactly what the filter and self-echo logic key on.
 
 ### 9.3 Tool and turn contract
 
@@ -534,9 +690,16 @@ interface CustomToolDef {
   input_schema: Record<string, unknown>;  // JSON Schema
 }
 
-// Threaded into every tool call. triggeringChannelId is the §8 turn context:
-// null for scheduled checks, the channel id for a mesh-driven turn.
-interface TurnContext { triggeringChannelId: string | null; }
+// Threaded into every tool call — the §8 turn context. The admin gate keys on
+// these three: operator authority requires kind === "channel" &&
+// channelIdx === adminChannelIdx && decryptVerified. A DM is kind "contact"
+// (never operator). "autonomous" is a scheduled check with no triggering message.
+interface TurnContext {
+  kind: "channel" | "contact" | "autonomous";
+  channelIdx?: number;     // present for kind === "channel"
+  contactKey?: string;     // present for kind === "contact"
+  decryptVerified?: boolean;
+}
 
 // The agent's per-turn decision (§5.3), emitted via the report_outcome tool.
 interface TurnOutcome {
@@ -545,15 +708,31 @@ interface TurnOutcome {
 }
 
 interface ToolResult { content: string; outcome?: TurnOutcome; }
-type ToolExecutor = (input: unknown, ctx: TurnContext) => Promise<ToolResult>;
+type ToolExecutor = (name: string, input: unknown, ctx: TurnContext) => Promise<ToolResult>;
 
 // The result of running one turn (one coalesced window or one scheduled check).
 interface TurnResult { outcome: TurnOutcome | null; text: string[]; }
+
+// The reasoning core, behind one interface. Deliver `userMessage` (a coalesced
+// window or a scheduled prompt) into the long-lived session, stream the agent's
+// turn, dispatch each tool call through `executor` (which applies policy + the
+// turn context), and resolve when the agent calls report_outcome / goes idle.
+// This is the seam that quarantines the cloud dependency. The production
+// implementation drives Claude Managed Agents via @anthropic-ai/sdk (verified
+// against 0.100.1, §6): `beta.sessions.events.send` delivers `userMessage` as a
+// `user.message` event, and `beta.sessions.events.toolRunner` streams the turn,
+// dispatching each `agent.custom_tool_use` through `executor` and posting the
+// `user.custom_tool_result` back. A scripted fake drives deterministic offline
+// tests against the sim (execution plan §4).
+interface AgentSession {
+  runTurn(userMessage: string, ctx: TurnContext, executor: ToolExecutor): Promise<TurnResult>;
+}
 ```
 
-These groups — configuration, the `meshcore-mcp` boundary, and the tool/turn
-contract — are the stable surfaces. Component internals (the coalescer, event log,
-permission gating, admin authorization) are free to change behind them.
+These groups — configuration, the `meshcore-mcp` boundary, the tool/turn
+contract, and the `AgentSession` seam — are the stable surfaces. Component
+internals (the coalescer, event log, permission gating, admin authorization, and
+the choice of orchestrator behind `AgentSession`) are free to change behind them.
 
 ---
 
@@ -581,35 +760,46 @@ permission gating, admin authorization) are free to change behind them.
 ```
 meshcore-elmer/
   src/
-    index.ts                 # entrypoint; wires bridge + session + supervisor
-    config.ts                # env-driven config, validated at startup
+    index.ts                 # entrypoint; wires bridge + session + supervisor (SystemClock)
+    config.ts                # env-driven ElmerConfig (§9.1), validated at startup
     meshcore/
-      mcp-client.ts          # MCP client for meshcore-mcp: tool calls + live-traffic subscription
-      filter.ts              # relevance filter (fixed rules, no LLM)
-      coalescer.ts           # per-thread debounce/coalescing buffer (§5)
-      eventlog.ts            # rolling log; immutable per-message provenance
+      mcp-client.ts          # MCP client: subprocess(stdio) | in-process(sim) transport;
+                             #   subscribe + notify-then-pull + dedupe by id (§4.1)
+      filter.ts              # relevance filter (fixed rules, no LLM): kind/direction/verified
+      coalescer.ts           # per-thread debounce/coalescing buffer, on the injected Clock (§5)
+      eventlog.ts            # rolling TrafficEvent log; immutable provenance
     agent/
-      bootstrap.ts           # create/fetch agent + environment
-      session.ts             # session create / reattach / lifecycle
-      stream.ts              # SSE event stream handling
-      tools.ts               # home-node custom tool definitions + executors
-      prompt.ts              # system prompt
+      bootstrap.ts           # create/fetch agent + environment (idempotent)
+      session.ts             # AgentSession interface + ManagedAgentSession (create/reattach)
+      stream.ts              # Managed Agents SSE stream → tool-call dispatch
+      tools.ts               # agent-facing custom tool defs + executors (facade over meshcore-mcp)
+      prompt.ts              # system prompt (the separate artifact)
     admin/
-      policy.ts              # admin node allowlist, admin channel id, per-node policy
+      policy.ts              # allowlist; adminChannel→channelIdx resolution; per-node tier→authority
       authz.ts               # turn-context authority resolution + channel gate (§8.4)
-      commands.ts            # command tier classification + admin command catalog
+      commands.ts            # tier classification via imported ADMIN_COMMANDS (§8.5)
     bridge.ts                # inbound + outbound orchestration loop
-    supervisor.ts            # scheduled check-ins (or external EventBridge)
-    confirm.ts               # confirmation handling for gated tools
+    supervisor.ts            # scheduled check-ins (internal timer, or external EventBridge)
+    confirm.ts               # confirmation flow for gated tools (§4.3)
+  test/
+    helpers/sim-server.ts    # sim world → MeshCoreClient → createServer → InMemoryTransport
+    helpers/fake-session.ts  # scripted AgentSession for deterministic policy tests
   Dockerfile
   package.json
   tsconfig.json
   infra/                     # Fargate task def, networking (CDK or Terraform)
 ```
 
-`meshcore-mcp` is a **separate repository** (see its spec) — the device layer,
-including the MeshCore connection and auto-reconnect. The `meshcore-elmer` tree above
-is the policy/conversation layer and consumes `meshcore-mcp` over MCP.
+The injectable `Clock` (`SystemClock` in prod, `@dpup/meshcore-sim`'s `SimClock`
+in tests) is **imported from `@dpup/meshcore-mcp`** — the same contract the device
+layer uses — and threaded into the coalescer, refractory, supervisor, and event
+log. Nothing in the bridge calls `Date.now()` directly; that is what lets the sim
+drive the time-domain conversation policy in virtual time (execution plan §4).
+
+`meshcore-mcp` is a **separate repository** (the device layer, including the
+MeshCore connection and auto-reconnect). The `meshcore-elmer` tree above is the
+policy/conversation layer: it consumes `meshcore-mcp` over MCP at runtime and
+imports its published types + `ADMIN_COMMANDS` at build time.
 
 ---
 
@@ -665,20 +855,25 @@ Cost levers, in order of impact:
 
 ## 14. Implementation milestones
 
-`meshcore-mcp` is built to its own spec as a prerequisite (or parallel track);
-the milestones below are `meshcore-elmer`'s.
+`meshcore-mcp`, `meshcore-ts`, and `meshcore-sim` are **built prerequisites**;
+the milestones below are `meshcore-elmer`'s. The companion
+`2026-05-29-execution-plan.md` is the **authoritative** sequence — it expands
+each milestone with its acceptance test and orders the work so that everything
+except the live session and the deploy is built and tested **offline against the
+sim** (via the `AgentSession` fake and the in-process `meshcore-mcp`). This table
+is the overview.
 
 | ID | Milestone | Done when |
 |---|---|---|
-| M0 | TS scaffold + `meshcore-mcp` integration | New TS project builds; the bridge connects to `meshcore-mcp` as an MCP client and reads node status / survey. |
-| M1 | Bridge skeleton | Inbound events received via the `meshcore-mcp` live-traffic subscription, filtered, and logged with provenance. No agent yet. |
-| M2 | Managed Agents session | Agent + environment + session created; a test `user.message` round-trips; stream parsed. |
-| M3 | Home-node custom tools | Tools defined; executors call `meshcore-mcp`; tool-use events dispatched and results returned. |
-| M4 | End-to-end inbound | A mesh message flows filter → session → agent → `send_mesh_message` → reply on the mesh. |
-| M5 | Conversation policy | Coalescer, `reply`/`hold`/`ignore` contract, refractory cooldown, priority lane, self-echo suppression all working. |
-| M6 | Scheduled check-ins | Supervisor triggers periodic health-summary runs. |
-| M7 | Permission policies (home node) | `send_mesh_message` and `set_radio_config` gated; confirmation flow works. |
-| M8 | Remote node administration | `admin_command` tool, admin-channel-scoped authorization, per-node policy, credential injection, audit log. |
+| M0 | TS scaffold + sim-backed `meshcore-mcp` integration | Project builds; the bridge's MCP client reaches `meshcore-mcp` both in-process (sim) and as a stdio subprocess, and reads node status / survey. |
+| M1 | Inbound ingestion | Live-traffic notify-then-pull working: `TrafficEvent`s pulled + deduped, filtered by kind/direction/verified, logged with provenance. On the injected clock. No agent yet. |
+| M2 | `AgentSession` + Managed Agents | The `AgentSession` seam exists with a scripted **fake**; the real `ManagedAgentSession` (agent + environment + session bootstrap) round-trips one `user.message` and parses the stream. **Gated on the §6 SDK verification.** |
+| M3 | Custom tool facade | Agent-facing tools defined; executors delegate to `meshcore-mcp`; tool-use dispatched and results returned. Driven end-to-end by the fake session against the sim. |
+| M4 | End-to-end inbound | A mesh message flows filter → session → agent → `send_mesh_message` → reply on the (sim) mesh — first with the fake, then a smoke test with the live session. |
+| M5 | Conversation policy | Coalescer (trailing debounce + max-wait), `reply`/`hold`/`ignore` contract, refractory cooldown, priority lane, self-echo suppression — all driven in virtual time by `SimClock`. |
+| M6 | Scheduled check-ins | Supervisor triggers periodic health-summary runs (autonomous turn context). |
+| M7 | Gating + confirmation (home node) | `send_mesh_message` and home-node `config`-tier `admin_command` gated; the §4.3 confirmation flow (with `dryRun` preview) works. |
+| M8 | Remote node administration | `admin_command` with admin-channel-scoped authority, per-node tier→authority policy, local tier classification, `meshcore-mcp` credential injection, durable audit log — adversarial cases driven by the sim. |
 | M9 | Deploy | Running on Fargate with tailnet reach, secrets wired, CloudWatch alerts live. |
 
 ---
@@ -688,24 +883,34 @@ the milestones below are `meshcore-elmer`'s.
 1. **Node firmware & address.** Confirm the home node runs `companion_radio_wifi`,
    reachable on the tailnet at a known IP and port (5000 default).
 2. **Tailnet reach from Fargate.** VPC subnet router vs. Tailscale-in-task?
-3. **`meshcore-mcp` surface.** The device-library questions — inbound event
-   shape, the send/admin operations, and, critically, per-message channel
-   identity and decrypt-verification (which the §8.4 turn-context gate depends
-   on) — move to the `meshcore-mcp` spec's open questions. Confirm they are
-   resolved there before `meshcore-elmer` integration.
-4. **Anthropic TS SDK version.** Confirm the installed `@anthropic-ai/sdk` version
-   exposes the Managed Agents (`beta.agents` / `beta.sessions`) namespace.
-5. **Admin channel.** Designate which private channel is the admin channel, and
-   confirm the bridge is provisioned with its secret key.
+3. **`meshcore-mcp` surface.** ✅ **Resolved.** The device library is built and
+   published (`@dpup/meshcore-mcp` v0.1.x). The inbound event is `TrafficEvent`
+   (§9.2); send/admin are `send_message` / the enumerated `admin` tool (§7, §8.5);
+   per-message channel identity is the numeric `channelIdx` and decrypt-verify is
+   the structural `decryptVerified` flag (§8.4). All pinned in this revision.
+4. **Anthropic TS SDK / Managed Agents.** ✅ **Resolved.** Verified present in
+   `@anthropic-ai/sdk@0.100.1` (`beta.agents` / `beta.environments` /
+   `beta.sessions`, `managed-agents-2026-04-01`); the turn maps onto
+   `beta.sessions.events.send` + `toolRunner` (§6, §9.3). Remaining action is
+   operational, not a risk: pin the version and add one live smoke test.
+5. **Admin channel.** Designate which private channel is the admin channel (a
+   `meshcore-mcp`-configured channel, by name or slot). Note the corrected
+   mechanism (§8.7): the bridge identifies it by the `channelIdx` it resolves at
+   startup; the channel **secret** lives in `meshcore-mcp`'s channel config, not
+   the bridge. Confirm the channel exists on the home node and that operators
+   hold its key.
 6. **Per-node policy.** Define the tier→authority policy for each admin-allowlisted
    node, and whether each node is solely owned or shared infrastructure (§8.6).
 7. **Conversation tunables.** Confirm starting values for the §5.6 parameters and
    the priority-lane keyword/flag set.
 8. **Confirmation channel.** How gated calls are surfaced for approval initially —
    log-and-CLI, a control message, a separate channel.
-9. **Existing meshcore-elmer behavior.** What the current Python bot does that must be
-   preserved (commands, response formats, known contacts) — port or drop each
-   deliberately.
+9. **Predecessor behavior — nothing to port.** `meshcore-elmer` is a fresh
+   project (§1); there is no prior `meshcore-elmer` to migrate. The rule-based
+   `checkmate` runs on Meshtastic and is unrelated — not a codebase to port from.
+   If any of its operator-facing conventions (command words, known-contact
+   handling) are worth echoing, raise them explicitly; the default is to design
+   fresh, not to preserve.
 
 ---
 
@@ -736,10 +941,12 @@ bridge/agent split that the main spec is forced into largely dissolves.
   replaces the Managed Agents session (§10) outright. "Long-lived" becomes:
   keep the Hermes process up, on a durable memory volume.
 - **Language.** Python. Hermes is a Python framework and its tools are typed
-  Python functions — so this variant does *not* rewrite meshcore-elmer to TypeScript;
-  it extends the existing Python codebase. (The MeshCore device library is
-  encapsulated in `meshcore-mcp` regardless of orchestrator — see below — so it
-  is not a factor in the language choice either way.)
+  Python functions — so this variant builds `meshcore-elmer` in **Python**
+  instead of the main spec's TypeScript. (There is no prior `meshcore-elmer`
+  codebase in either language — §1; this is a language *choice* for a fresh
+  build, not a continuation.) The MeshCore device library is encapsulated in
+  `meshcore-mcp` regardless of orchestrator — see below — so it is not a factor
+  in the language choice either way.
 - **MeshCore transport.** The device layer is `meshcore-mcp`, the same MCP server
   the Managed Agents path uses — Hermes consumes it directly as a local
   `mcp_servers` entry. So the device integration is *shared*, not a
@@ -793,7 +1000,8 @@ Gain:
   on your own infrastructure.
 - Native scheduling, persistent memory, and subagents.
 - Provider freedom — including the option of a fully local model.
-- Stays in Python — continuous with the existing meshcore-elmer codebase.
+- A Python build, if Python is preferred for this project (not a continuation of
+  any existing codebase — there is none; see §1).
 
 Give up:
 
