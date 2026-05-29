@@ -56,6 +56,12 @@ import {
   formatUserMessageWindow,
 } from "./bridge.js";
 import { ConfigError, loadConfig } from "./config.js";
+import {
+  LoggingPermissiveConfirmer,
+  defaultClassifier,
+  defaultPreviewBuilder,
+  withConfirmation,
+} from "./confirm.js";
 import { createCoalescer } from "./meshcore/coalescer.js";
 import { EventLog } from "./meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
@@ -150,6 +156,41 @@ export async function main(): Promise<BootHandles> {
     recordOutcome: recorder.recordOutcome,
   });
 
+  // M7: read the home node's advertised name once at startup — the
+  // {@link defaultClassifier} uses it to identify home-node-targeted
+  // `admin_command` calls (PRD §8.6 — "the home node is an implicit,
+  // always-present entry"). A separate `surveyMesh()` keeps M5's bridge
+  // home-pubkey discovery unchanged (defense-in-depth: both reads happen
+  // off the same in-memory survey on a healthy boot; a partial failure
+  // surfaces through the same `onError`). If the survey fails the bridge
+  // refuses to start — the M7 gate is not optional.
+  logInfo("reading home node identity for M7 gating");
+  const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
+
+  // M7: compose the confirmation flow primitive around the M3 facade
+  // executor (PRD §4.3; plan §7 "M7"). The wrap holds gated calls until
+  // the {@link LoggingPermissiveConfirmer} (M7 default — see its docstring)
+  // approves them and surfaces a dry-run preview synthesized from
+  // ADMIN_COMMANDS without contacting the device (PRD §8.4). The wrap
+  // composes *before* the coalescer so dispatch order at a tool call
+  // becomes: refractory check → confirmation check → inner executor.
+  // M8 will layer the channel-scoped authority gate on top by extending
+  // the inner executor or wrapping the classifier; the M7 mechanism is
+  // policy-shaped, not policy-baked.
+  const guardedExecutor = withConfirmation(executor, {
+    confirmer: new LoggingPermissiveConfirmer({
+      logger: {
+        info: (message) => process.stderr.write(`meshcore-elmer: ${message}\n`),
+        error: (message, err) => logError(message, err),
+      },
+    }).confirm,
+    classifier: defaultClassifier({ homeNodeName }),
+    previewBuilder: defaultPreviewBuilder(),
+    onError: (err) => {
+      logError("confirmation flow error (fail-closed)", err);
+    },
+  });
+
   // Bootstrap the agent / environment / session idempotently. With all three
   // ids pre-set in env (ELMER_AGENT_ID / ELMER_ENVIRONMENT_ID / ELMER_SESSION_ID)
   // this is a triple-retrieve and the session reattaches to its prior
@@ -191,7 +232,12 @@ export async function main(): Promise<BootHandles> {
   );
   const coalescer = createCoalescer({
     session,
-    executor,
+    // M7: the coalescer wraps refractory around whatever executor it
+    // receives. Passing the M7 `guardedExecutor` here is what threads
+    // refractory check → confirmation check → inner facade through every
+    // turn (PRD §4.3, §5.4). Production composition order is documented
+    // on `src/confirm.ts`.
+    executor: guardedExecutor,
     buildContext: (event) => buildContextFromEvent(event),
     formatUserMessage: (events) => formatUserMessageWindow(events),
     clock,
@@ -221,7 +267,11 @@ export async function main(): Promise<BootHandles> {
     mcp,
     session,
     eventLog,
-    executor,
+    // The bridge's `executor` field is only consulted when no `sink` is
+    // injected (it constructs the M4 trivial sink for tests). The
+    // production path passes `sink: coalescer`, so this is defensive
+    // consistency with the coalescer's M7-guarded executor.
+    executor: guardedExecutor,
     clock,
     sink: coalescer,
     supervisor,
