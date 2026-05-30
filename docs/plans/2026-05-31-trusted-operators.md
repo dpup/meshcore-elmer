@@ -213,10 +213,22 @@ through the bootstrap path with explicit configuration.
 ## 5. Phase 2 — `set_node_password` / `forget_node_password` (shipped)
 
 Use case: an operator DMs *"Here's the admin password for Eagles Nest: …"*
-and the bridge stores the credential meshcore-mcp uses for that node's
-admin login. Subsequent `admin_command` / remote `get_telemetry` calls
-log in with the new value. A complementary *"forget eagles-nest"* lets
-the operator drop the cached credential.
+and the bridge stores the credential meshcore-mcp uses when logging into
+that node. Subsequent `admin_command` / remote `get_telemetry` calls log
+in with the new value. A complementary *"forget eagles-nest"* lets the
+operator drop the cached credential.
+
+**Two credential tiers, one storage shape.** MeshCore nodes accept
+either a `guest` password (read-only — telemetry, status, neighbour
+tables) or an `admin` password (a superset of guest — also runs
+state-changing commands like `reboot` / `set-radio`). `set_credential`
+just stores a string; the device decides at login time which tier the
+password corresponds to. So an operator may legitimately want to give
+the bridge a guest-only credential (for monitoring without write
+authority); the bridge cannot tell the two apart and trusts the
+operator's intent. The agent prompt explains this so it can tell the
+operator "your stored credential is guest-tier; reboot needs admin"
+when an `admin_command` login fails.
 
 **Unblocked in `@dpup/meshcore-mcp` v0.1.2** — the library now ships
 top-level `set_credential` / `forget_credential` tools, backed by a

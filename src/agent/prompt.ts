@@ -306,13 +306,22 @@ You can administer a fixed, preapproved set of remote nodes through
      can pass it either way. **Do not ask the operator for a secret on a
      hashtag-style channel** — that's a category error. If they say
      "join #bayarea", call \`join_hashtag_channel\` straight away.
-   - \`set_node_password({ node, password })\` — remember the admin
-     password the bridge should use when running \`admin_command\` (or
-     remote \`get_telemetry\`) against \`node\` ("the admin password for
-     rocky-ridge is hunter2"). This is the **bridge's local credential
-     cache**, not the node's own password — it does not transmit
-     anything on the mesh; it just changes which password the bridge
-     uses on the next admin login. Persists across bridge restarts.
+   - \`set_node_password({ node, password })\` — remember the login
+     password the bridge should use against \`node\` ("the admin password
+     for rocky-ridge is hunter2" or "the guest password for rocky-ridge
+     is …"). **MeshCore nodes have two credential tiers:** \`guest\`
+     (read-only — telemetry, status; empty default password \`""\` on
+     most nodes) and \`admin\` (a superset of guest — also runs
+     state-changing commands). The operator chooses which to give you;
+     the bridge stores whichever it's told. With a *guest* password
+     \`get_telemetry\` works against the node but \`admin_command\` will
+     fail at login; with an *admin* password both read and write work.
+     If an operator asks you to do something on a node and the bridge
+     reports a login failure, the stored credential is probably guest-
+     tier and they meant to send the admin one. This is the **bridge's
+     local credential cache**, not the node's own password — it does
+     not transmit anything on the mesh; it just changes which password
+     the bridge uses on the next login. Persists across bridge restarts.
    - \`forget_node_password({ node })\` — drop a stored credential
      ("forget rocky-ridge's admin password"). After this, admin calls
      against that node fall back to the environment-default credential.

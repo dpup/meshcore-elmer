@@ -269,10 +269,12 @@ const GET_TELEMETRY_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_TELEMETRY,
   description:
-    "Admin-side health snapshot of a single remote contact node (battery, " +
-    "uptime, radio config, tx queue, last-heard). Queries the remote node " +
-    "directly and times out if it is offline or out of range — this call " +
-    "*does* consume airtime. Returns no link-quality data: RSSI/SNR are " +
+    "Health snapshot of a single remote contact node (battery, uptime, " +
+    "radio config, tx queue, last-heard). Read-only — requires only the " +
+    "node's **guest** credential (the empty default `\"\"` covers most " +
+    "nodes); admin is not needed for telemetry reads. Queries the remote " +
+    "node directly: it consumes airtime and times out if the node is " +
+    "offline or out of range. Returns no link-quality data: RSSI/SNR are " +
     "per-frame attributes, not node attributes; for link quality between " +
     "a contact and home, read `get_recent_activity` and look at the " +
     "`rssi` / `snr` fields on the contact's most recent inbound events. " +
@@ -448,19 +450,27 @@ const SET_NODE_PASSWORD_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.SET_NODE_PASSWORD,
   description:
-    "Persist the admin login password the bridge will use when issuing " +
-    "`admin_command` (or remote `get_telemetry`) against `node`. " +
-    "`password` is the operator-supplied secret (max 256 chars). This is " +
-    "the **bridge's local credential cache** — it does NOT change the " +
-    "node's own password and never transmits on the mesh. The node must " +
-    "already be in the device's contact list (a typo'd name is rejected " +
-    "by the device layer so credentials never silently land under the " +
-    "wrong key). Overwrites any existing entry for that node. The stored " +
-    "password persists across bridge restarts under `MESHCORE_STATE_DIR`. " +
-    "Honored only from a verified operator-allowlisted DM or an admin-" +
-    "channel post on a node the operator's policy authorizes sensitive-" +
-    "tier actions on; the bridge rejects this tool from anywhere else " +
-    "and the audit log records every attempt with the password redacted.",
+    "Persist the login password the bridge will use when logging into " +
+    "`node` for subsequent `admin_command` / remote `get_telemetry` calls. " +
+    "MeshCore nodes have **two credential tiers**: `guest` (read-only — " +
+    "telemetry, status) and `admin` (a superset of guest — also runs " +
+    "state-changing commands like `reboot`, `set-radio`, etc.). The " +
+    "operator picks which password to give you; the bridge cannot tell " +
+    "the two apart and just stores what it's told. So: if the operator " +
+    "gives you a *guest* password you can read telemetry on that node " +
+    "but `admin_command` calls will fail at login; if they give you an " +
+    "*admin* password both read and write work. `password` is the " +
+    "operator-supplied secret (max 256 chars). This is the **bridge's " +
+    "local credential cache** — it does NOT change the node's own " +
+    "password and never transmits on the mesh. The node must already be " +
+    "in the device's contact list (a typo'd name is rejected by the " +
+    "device layer so credentials never land under the wrong key). " +
+    "Overwrites any existing entry. The stored password persists across " +
+    "bridge restarts under `MESHCORE_STATE_DIR`. Honored only from a " +
+    "verified operator-allowlisted DM or admin-channel post on a node " +
+    "the operator's policy authorizes sensitive-tier actions on; the " +
+    "bridge rejects this tool from anywhere else and the audit log " +
+    "records every attempt with the password redacted.",
   input_schema: {
     type: "object",
     properties: {
