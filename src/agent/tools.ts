@@ -214,9 +214,15 @@ const GET_TELEMETRY_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_TELEMETRY,
   description:
-    "Diagnostic snapshot of a single remote contact node (battery, stats, " +
-    "last-heard). Read-only, no airtime. Use this for a per-node health check " +
-    "during a scheduled review or in response to an operator's question.",
+    "Admin-side health snapshot of a single remote contact node (battery, " +
+    "uptime, radio config, tx queue, last-heard). Queries the remote node " +
+    "directly and times out if it is offline or out of range — this call " +
+    "*does* consume airtime. Returns no link-quality data: RSSI/SNR are " +
+    "per-frame attributes, not node attributes; for link quality between " +
+    "a contact and home, read `get_recent_activity` and look at the " +
+    "`rssi` / `snr` fields on the contact's most recent inbound events. " +
+    "Use `get_telemetry` for battery / uptime / radio config; do NOT use " +
+    "it to answer \"what's my signal?\".",
   input_schema: {
     type: "object",
     properties: {
@@ -779,8 +785,16 @@ function summarizeRecentActivity(events: TrafficEvent[]): string {
         : e.sender !== undefined
           ? `from=${e.sender}`
           : "?";
-    const text = e.text !== undefined ? ` text=${JSON.stringify(e.text)}` : "";
-    return `  - ${e.id} at=${e.at} kind=${e.kind} ${where}${text}`;
+    const parts = [`  - ${e.id} at=${e.at} kind=${e.kind} ${where}`];
+    if (e.direction !== undefined) parts.push(`dir=${e.direction}`);
+    // Per-frame link quality lives here — this is the *only* surface the
+    // agent has for RSSI / SNR of a contact's last hop to home.
+    // `get_telemetry` / `get_node_status` (NodeHealth) are admin-side and
+    // do NOT carry RSSI/SNR.
+    if (e.rssi !== undefined) parts.push(`rssi=${e.rssi}`);
+    if (e.snr !== undefined) parts.push(`snr=${e.snr}`);
+    if (e.text !== undefined) parts.push(`text=${JSON.stringify(e.text)}`);
+    return parts.join(" ");
   });
   return `${head}\n${lines.join("\n")}`;
 }

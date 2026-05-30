@@ -117,8 +117,10 @@ export async function ensureAgent(
  *
  * Note: this is **informational, not fail-closed**. The operator may have
  * intentionally pinned an older agent to preserve session memory; we say
- * what we see and let them decide. Unset `ELMER_AGENT_ID` (and clear the
- * state file's `agentId`) to mint fresh.
+ * what we see and let them decide. To mint fresh: clear BOTH the env var
+ * and the state file (each is a source of agentId on its own; the state
+ * file is re-written after every successful retrieve, so removing it
+ * once before unsetting the env var isn't enough).
  */
 function warnOnToolDrift(
   existingAgent: unknown,
@@ -145,12 +147,18 @@ function warnOnToolDrift(
   if (missingOnAgent.length === 0 && extraOnAgent.length === 0) return;
   const agentId = (existingAgent as { id?: unknown }).id;
   const idLabel = typeof agentId === "string" ? agentId : "(unknown)";
+  // Multi-line so the remediation order is unambiguous: env var AND state
+  // file must both be cleared before the next start — the state file is
+  // re-written on every retrieve, so `rm` once before unsetting the env
+  // var leaves a stale agentId behind on the next run.
   process.stderr.write(
-    `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build. ` +
-      `missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}; ` +
-      `extra on agent: ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}. ` +
-      `Unset ELMER_AGENT_ID (and clear .elmer-state.json's agentId) to mint a fresh agent — ` +
-      `the old session's network memory will be lost.\n`,
+    `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build.\n` +
+      `  missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}\n` +
+      `  extra on agent:   ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}\n` +
+      `  To mint a fresh agent (old session's network memory will be lost), run BOTH:\n` +
+      `    unset ELMER_AGENT_ID\n` +
+      `    rm .elmer-state.json\n` +
+      `  then restart. Clearing only one leaves the stale agentId on the next start.\n`,
   );
 }
 

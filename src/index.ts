@@ -136,21 +136,26 @@ function formatToolResult(
   }
   const ok = !result.content.startsWith("error:");
   const tag = ok ? "ok" : "error";
+  // On error, surface the failure detail inline — the agent's view of the
+  // failure is the one operators need to see when triaging "why did the
+  // bot answer like that?". Strip the leading "error: " prefix and cap at
+  // 240 chars so a stack-like message stays scannable.
+  const errSuffix = ok ? "" : `: ${result.content.slice(7).slice(0, 240)}`;
   // Compact agent-input echo for the most useful tools; everything else gets
   // a short generic line so the log stays scannable.
   if (name === "send_mesh_message" && typeof input === "object" && input !== null) {
     const i = input as { target?: unknown; text?: unknown };
-    return `tool send_mesh_message target=${JSON.stringify(i.target)} text=${JSON.stringify(i.text)} → ${tag}`;
+    return `tool send_mesh_message target=${JSON.stringify(i.target)} text=${JSON.stringify(i.text)} → ${tag}${errSuffix}`;
   }
   if (name === "admin_command" && typeof input === "object" && input !== null) {
     const i = input as { target_node?: unknown; command?: unknown };
-    return `tool admin_command node=${JSON.stringify(i.target_node)} cmd=${JSON.stringify(i.command)} → ${tag}`;
+    return `tool admin_command node=${JSON.stringify(i.target_node)} cmd=${JSON.stringify(i.command)} → ${tag}${errSuffix}`;
   }
   if (name === "report_outcome") {
     // Decoded outcome is logged via loggedRecordOutcome — skip the duplicate.
     return "";
   }
-  return `tool ${name} → ${tag}`;
+  return `tool ${name} → ${tag}${errSuffix}`;
 }
 
 /**
