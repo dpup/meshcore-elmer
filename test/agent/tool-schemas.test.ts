@@ -78,7 +78,7 @@ function walk(
 describe("M3 facade tool schemas — API compatibility (regression)", () => {
   const tools = facadeTools();
 
-  it("ships exactly the seven facade tools", () => {
+  it("ships exactly the eight facade tools", () => {
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         "admin_command",
@@ -86,6 +86,7 @@ describe("M3 facade tool schemas — API compatibility (regression)", () => {
         "get_node_status",
         "get_recent_activity",
         "get_telemetry",
+        "join_channel",
         "report_outcome",
         "send_mesh_message",
       ].sort(),

@@ -68,6 +68,7 @@ export const TOOL_NAMES = {
   GET_TELEMETRY: "get_telemetry",
   SEND_MESH_MESSAGE: "send_mesh_message",
   ADMIN_COMMAND: "admin_command",
+  JOIN_CHANNEL: "join_channel",
   REPORT_OUTCOME: "report_outcome",
 } as const;
 
@@ -118,6 +119,7 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
     GET_TELEMETRY_DEF,
     SEND_MESH_MESSAGE_DEF,
     ADMIN_COMMAND_DEF,
+    JOIN_CHANNEL_DEF,
     REPORT_OUTCOME_DEF,
   ];
 
@@ -136,6 +138,8 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
           return await handleSendMeshMessage(inputs.mcp, input);
         case TOOL_NAMES.ADMIN_COMMAND:
           return await handleAdminCommand(inputs.mcp, input);
+        case TOOL_NAMES.JOIN_CHANNEL:
+          return await handleJoinChannel(inputs.mcp, input);
         case TOOL_NAMES.REPORT_OUTCOME:
           return await handleReportOutcome(inputs.recordOutcome, input);
         default:
@@ -290,6 +294,39 @@ const ADMIN_COMMAND_DEF: CustomToolDef = {
   },
 };
 
+const JOIN_CHANNEL_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.JOIN_CHANNEL,
+  description:
+    "Add a private channel slot to the home radio so the bridge can decrypt " +
+    "traffic on it. `name` is the human label (e.g. \"SIERRA\"); `secret` is " +
+    "the 32-hex-character shared key the operator provided. Optional `index` " +
+    "picks a specific slot; omit for the next free one. The slot persists " +
+    "on the radio's NVS across bridge restarts. Honored only from a verified " +
+    "operator-allowlisted DM or an admin-channel post (PRD §8.4 extended); " +
+    "the bridge rejects this tool from anywhere else and the audit log " +
+    "records every attempt.",
+  input_schema: {
+    type: "object",
+    properties: {
+      name: {
+        type: "string",
+        description: "Channel display name (e.g. \"SIERRA\", \"EAGLES-NEST\").",
+      },
+      secret: {
+        type: "string",
+        description: "32-hex-character shared channel key.",
+      },
+      index: {
+        type: "number",
+        description:
+          "Optional slot index; omit to use the next free slot.",
+      },
+    },
+    required: ["name", "secret"],
+  },
+};
+
 const REPORT_OUTCOME_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.REPORT_OUTCOME,
@@ -395,6 +432,29 @@ async function handleAdminCommand(
     { dryRun: parsed.dryRun },
   );
   return { content: summarizeAdminResult(result) };
+}
+
+/**
+ * `join_channel` — pass `{ name, secret, index? }` through to `meshcore-mcp`'s
+ * `set_channel`. The structural authority gate (`withAdminAuthz`, PRD §8.4
+ * extended) keeps this from being called from non-operator turns; the M3
+ * facade just executes when reached.
+ */
+async function handleJoinChannel(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseJoinChannelInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const result = await mcp.setChannel({
+    name: parsed.name,
+    secret: parsed.secret,
+    index: parsed.index,
+  });
+  return {
+    content:
+      `joined channel index=${result.index} name=${JSON.stringify(result.name)}`,
+  };
 }
 
 /**
@@ -596,6 +656,58 @@ function parseAdminCommandInput(input: unknown): AdminCommandParse {
     command: command.trim(),
     params: params as Record<string, unknown> | undefined,
     dryRun,
+  };
+}
+
+interface JoinChannelParse {
+  name: string;
+  secret: string;
+  index?: number;
+  error?: string;
+}
+
+function parseJoinChannelInput(input: unknown): JoinChannelParse {
+  const name = readProp(input, "name");
+  const secret = readProp(input, "secret");
+  const index = readProp(input, "index");
+
+  if (typeof name !== "string" || name.trim() === "") {
+    return {
+      name: "",
+      secret: "",
+      error: "`name` is required — the channel display label",
+    };
+  }
+  if (typeof secret !== "string" || secret.trim() === "") {
+    return {
+      name: "",
+      secret: "",
+      error: "`secret` is required — the 32-hex-character shared channel key",
+    };
+  }
+  const trimmedSecret = secret.trim();
+  if (!/^[0-9a-f]{32}$/i.test(trimmedSecret)) {
+    return {
+      name: "",
+      secret: "",
+      error:
+        "`secret` must be exactly 32 hex characters (a 16-byte MeshCore key)",
+    };
+  }
+  if (
+    index !== undefined &&
+    (typeof index !== "number" || !Number.isInteger(index) || index < 0)
+  ) {
+    return {
+      name: "",
+      secret: "",
+      error: "`index` must be a non-negative integer when present",
+    };
+  }
+  return {
+    name: name.trim(),
+    secret: trimmedSecret,
+    index: index as number | undefined,
   };
 }
 

@@ -495,6 +495,7 @@ async function runOnce(): Promise<RunObservations> {
   const guardedExecutor = withAdminAuthz(executor, {
     policy,
     adminChannelIdx,
+    operatorPubkeys: [],
     homeNodeName,
     confirmer,
     previewBuilder: defaultPreviewBuilder(),

@@ -396,6 +396,7 @@ export async function main(): Promise<BootHandles> {
   const guardedExecutor = withAdminAuthz(executor, {
     policy: adminPolicy,
     adminChannelIdx,
+    operatorPubkeys: config.operatorPubkeys,
     homeNodeName,
     confirmer: new LoggingPermissiveConfirmer({
       logger: {

@@ -27,21 +27,54 @@ import type { Authority } from "../config.js";
 import type { TurnContext } from "../agent/session.js";
 
 /**
- * What a §8.4 turn carries for admin purposes (PRD §8.4 step 3):
+ * What a §8.4 turn carries for admin purposes (PRD §8.4 extended, see
+ * `docs/plans/2026-05-31-trusted-operators.md`):
  *
- * - `"operator"` — the turn was triggered on the admin channel, the
- *   triggering frame was decrypt-verified, and `channelIdx` matched the
- *   resolved `adminChannelIdx`. Possession of the channel secret is the
- *   operator credential (PRD §8.2).
+ * - `"operator"` — the turn comes from a recognized operator. **Two paths**
+ *   grant this:
+ *
+ *   1. **Admin channel** (PRD §8.2 original model): a decrypt-verified
+ *      channel post whose `channelIdx` matches the resolved
+ *      `adminChannelIdx`. Possession of the channel secret is the
+ *      membership credential.
+ *   2. **Operator DM**: a decrypt-verified `contact` (DM) whose `sender` /
+ *      `contactKey` prefix-matches an entry in the configured
+ *      `operatorPubkeys` allowlist. MeshCore DM crypto authenticates the
+ *      sender's identity key; the allowlist names which keys are operators.
+ *
+ *   Either path → `"operator"`. An operator posting on a public channel
+ *   does NOT carry operator authority on that turn (PRD §8.3 — operators
+ *   speak ops on the ops venues, not in casual traffic).
+ *
  * - `"autonomous"` — the turn is a scheduled check (`kind: "autonomous"`).
  *   No triggering message, no operator. Only commands the per-node policy
  *   marks `autonomous` for the relevant tier may run.
- * - `undefined` — anything else: a DM (`kind: "contact"`), a non-admin
- *   channel, an unverified admin-channel datagram, an admin-channel turn
- *   whose `adminChannelIdx` did not resolve at startup. **No admin
- *   authority.** Every admin command rejects.
+ * - `undefined` — anything else: a DM from a non-allowlisted sender, an
+ *   admin-channel turn whose `adminChannelIdx` didn't resolve, an
+ *   unverified frame on any channel, a public channel post. **No admin
+ *   authority.** Every operator-tier command rejects.
  */
 export type TurnAuthority = "operator" | "autonomous" | undefined;
+
+/**
+ * How a `"operator"` authority was granted — surfaced into the audit
+ * record so the audit answers not just "who got authority?" but "via which
+ * path?". `undefined` when there is no authority on the turn.
+ */
+export type AuthoritySource =
+  | "admin-channel"
+  | "operator-dm"
+  | "autonomous"
+  | undefined;
+
+/**
+ * The combined output of {@link resolveTurnAuthority} — the authority
+ * itself plus the path that granted it. Audit always wants both.
+ */
+export interface ResolvedAuthority {
+  authority: TurnAuthority;
+  source: AuthoritySource;
+}
 
 /**
  * The output of {@link decide}: what the integrating wrap should do with
@@ -60,38 +93,105 @@ export type GateDecision =
   | { kind: "reject"; reason: string };
 
 /**
- * Resolve the §8.4 turn authority from a {@link TurnContext} and the
- * resolved `adminChannelIdx`.
+ * Inputs to {@link resolveTurnAuthority} — the two pieces of resolved
+ * config the bridge consults to classify a turn.
+ */
+export interface ResolveTurnAuthorityInputs {
+  /**
+   * The resolved admin channel slot index, or `undefined` if the channel
+   * couldn't be resolved at startup. `undefined` ⇒ the admin-channel path
+   * is closed (fail-closed; PRD §8.7).
+   */
+  adminChannelIdx: number | undefined;
+  /**
+   * The static operator pubkey allowlist (PRD §8.4 extended). Each entry
+   * is a lowercase hex string of the operator's identity public key (or a
+   * prefix thereof). DM `contactKey`s prefix-match against this set.
+   */
+  operatorPubkeys: readonly string[];
+}
+
+/**
+ * Resolve the turn authority from a {@link TurnContext} and the bridge's
+ * configured admin venues (PRD §8.4 extended).
  *
- * Per PRD §8.4 step 3 verbatim:
+ * The two operator paths (see {@link TurnAuthority}):
  *
- * - `ctx.kind === "channel"` AND `ctx.channelIdx === adminChannelIdx` AND
- *   `ctx.decryptVerified === true` ⇒ `"operator"`.
- * - `ctx.kind === "autonomous"` ⇒ `"autonomous"`.
- * - Anything else ⇒ `undefined` (no admin authority).
+ * 1. **Admin channel**: `kind === "channel"`, `channelIdx === adminChannelIdx`,
+ *    `decryptVerified === true`. Source: `"admin-channel"`.
+ * 2. **Operator DM**: `kind === "contact"`, `decryptVerified === true`,
+ *    `contactKey` hex-prefix-matches an entry in `operatorPubkeys`. Source:
+ *    `"operator-dm"`. Match is case-insensitive; either side may be the
+ *    prefix of the other (the device layer emits `sender` as a hex prefix,
+ *    not the full key — same convention self-echo layer 2 uses).
  *
- * **Fail-closed when the admin channel did not resolve at startup.** PRD
- * §8.7 / plan §6 decision #7: an unresolved `adminChannelIdx` ⇒ operator
- * authority is **never** granted. The caller signals this by passing
- * `adminChannelIdx === undefined`; this function then short-circuits the
- * operator branch and returns `"autonomous"` only for autonomous turns
- * (read-only and autonomous-permitted commands continue working) and
- * `undefined` for everything else.
+ * **Fail-closed when the admin channel didn't resolve at startup.** An
+ * `adminChannelIdx === undefined` short-circuits the admin-channel path;
+ * the DM path is independent and still works (the operator allowlist is
+ * config, not device state).
+ *
+ * **Operators on public channels carry no authority.** A turn whose
+ * triggering window came from a non-admin channel never resolves to
+ * `"operator"`, even if the sender's pubkey is on the allowlist — operators
+ * have two structural venues (admin channel post, DM); everywhere else is
+ * conversation.
  */
 export function resolveTurnAuthority(
   ctx: TurnContext,
-  adminChannelIdx: number | undefined,
-): TurnAuthority {
-  if (ctx.kind === "autonomous") return "autonomous";
-  if (ctx.kind === "channel") {
-    if (adminChannelIdx === undefined) return undefined; // fail-closed
-    if (ctx.channelIdx !== adminChannelIdx) return undefined;
-    if (ctx.decryptVerified !== true) return undefined;
-    return "operator";
+  inputs: ResolveTurnAuthorityInputs,
+): ResolvedAuthority {
+  if (ctx.kind === "autonomous") {
+    return { authority: "autonomous", source: "autonomous" };
   }
-  // kind === "contact" (a DM) ⇒ never operator (PRD §8.2 — admin channel
-  // is the sole locus).
-  return undefined;
+  if (ctx.kind === "channel") {
+    if (inputs.adminChannelIdx === undefined) {
+      return { authority: undefined, source: undefined };
+    }
+    if (ctx.channelIdx !== inputs.adminChannelIdx) {
+      return { authority: undefined, source: undefined };
+    }
+    if (ctx.decryptVerified !== true) {
+      return { authority: undefined, source: undefined };
+    }
+    return { authority: "operator", source: "admin-channel" };
+  }
+  if (ctx.kind === "contact") {
+    if (ctx.decryptVerified !== true) {
+      return { authority: undefined, source: undefined };
+    }
+    if (ctx.contactKey === undefined || ctx.contactKey.trim() === "") {
+      return { authority: undefined, source: undefined };
+    }
+    if (matchesOperatorPubkey(ctx.contactKey, inputs.operatorPubkeys)) {
+      return { authority: "operator", source: "operator-dm" };
+    }
+    return { authority: undefined, source: undefined };
+  }
+  return { authority: undefined, source: undefined };
+}
+
+/**
+ * Case-insensitive hex-prefix match between a `contactKey` (from
+ * `TrafficEvent.sender`, often a `pubKeyPrefix` rather than the full 64-hex
+ * pubkey) and a configured operator pubkey. Either side may be the prefix
+ * of the other — what we want is "do they refer to the same identity?".
+ *
+ * Mirrors the self-echo layer-2 prefix logic in `src/meshcore/filter.ts` so
+ * operators add their pubkey to config exactly once, whatever length they
+ * choose to specify.
+ */
+function matchesOperatorPubkey(
+  contactKey: string,
+  operatorPubkeys: readonly string[],
+): boolean {
+  const senderLc = contactKey.toLowerCase().trim();
+  for (const pk of operatorPubkeys) {
+    const pkLc = pk.toLowerCase().trim();
+    if (pkLc === "") continue;
+    if (pkLc.startsWith(senderLc)) return true;
+    if (senderLc.startsWith(pkLc)) return true;
+  }
+  return false;
 }
 
 /**

@@ -152,6 +152,7 @@ function makeRecord(overrides: Partial<AdminAuditRecord>): AdminAuditRecord {
     command: "reboot",
     tier: "destructive",
     turnAuthority: "operator",
+    authoritySource: "admin-channel",
     requiredAuthority: "operator",
     decision: "allow",
     trigger: { kind: "channel", channelIdx: 3, decryptVerified: true },

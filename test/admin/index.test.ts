@@ -100,6 +100,7 @@ function buildWrap(
   inner: ToolExecutor,
   opts: {
     adminChannelIdx?: number | undefined;
+    operatorPubkeys?: readonly string[];
     homeNodeName?: string;
     onError?: (err: unknown) => void;
     previewBuilderThrows?: boolean;
@@ -127,6 +128,7 @@ function buildWrap(
     adminChannelIdx: "adminChannelIdx" in opts
       ? opts.adminChannelIdx
       : ADMIN_CHANNEL_IDX,
+    operatorPubkeys: opts.operatorPubkeys ?? [],
     homeNodeName: opts.homeNodeName ?? HOME,
     confirmer,
     previewBuilder,

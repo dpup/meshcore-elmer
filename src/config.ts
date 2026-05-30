@@ -117,6 +117,19 @@ export interface ElmerConfig {
   adminPolicy: Record<string, Partial<Record<RiskTier, Authority>>>;
 
   /**
+   * Operator pubkey allowlist — the DM path to operator authority (PRD §8.4
+   * extended, `docs/plans/2026-05-31-trusted-operators.md`). Each entry is
+   * a hex public key (or prefix) of an authorized operator's companion
+   * node. A verified DM from any matching sender resolves to operator
+   * authority, parallel to a verified admin-channel post.
+   *
+   * Empty by default — closes the DM path so the admin channel stays the
+   * sole locus (PRD §8.2 original model). Configured via
+   * `ELMER_OPERATOR_PUBKEYS` as a JSON array of strings.
+   */
+  operatorPubkeys: readonly string[];
+
+  /**
    * The M6 supervisor cadence (PRD §4.2). `intervalMs` is the period in
    * injected-clock milliseconds between scheduled autonomous turns; default
    * is {@link SUPERVISOR_INTERVAL_DEFAULT_MS} (15 minutes — PRD §4.2's
@@ -330,6 +343,12 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  * - `ELMER_ADMIN_CHANNEL_SECRET` — 32-hex-character (16-byte) secret used
  *   when auto-creating the admin channel. Lets you pre-share the key
  *   out-of-band; ignored if the channel already exists.
+ * - `ELMER_OPERATOR_PUBKEYS` — JSON array of operator MeshCore companion-
+ *   node public keys (hex, ≥ 12 chars each). A verified DM from any
+ *   matching sender resolves to operator authority, parallel to a verified
+ *   admin-channel post (PRD §8.4 extended; see
+ *   `docs/plans/2026-05-31-trusted-operators.md`). Empty by default — DM
+ *   path closed.
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -350,6 +369,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
         "ELMER_MCP_ARGS / ELMER_MCP_ENV.",
     );
   }
+
+  const operatorPubkeys = parseOperatorPubkeys(
+    readVar(env, "ELMER_OPERATOR_PUBKEYS"),
+  );
 
   const adminChannel = readVar(env, "ELMER_ADMIN_CHANNEL") ?? "elmer-admin";
   const adminChannelSecret = readVar(env, "ELMER_ADMIN_CHANNEL_SECRET");
@@ -382,10 +405,54 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     autoCreateAdminChannel,
     adminChannelSecret,
     adminPolicy,
+    operatorPubkeys,
     supervisor: { intervalMs: supervisorIntervalMs },
     stateFile: readVar(env, "ELMER_STATE_FILE") ?? DEFAULT_STATE_FILE,
     cleanupOrphans: parseBoolean(readVar(env, "ELMER_CLEANUP_ORPHANS")),
   };
+}
+
+/**
+ * Parse `ELMER_OPERATOR_PUBKEYS` — a JSON array of hex pubkey strings (or
+ * prefixes). Each entry must be `/^[0-9a-f]+$/i` with at least 12 hex
+ * characters (one byte is too permissive — 6 bytes / 12 hex is the floor
+ * for accidental-collision resistance). Absent or empty ⇒ `[]` (DM path
+ * closed; admin-channel-only model).
+ */
+function parseOperatorPubkeys(raw: string | undefined): readonly string[] {
+  if (raw === undefined) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(
+      `ELMER_OPERATOR_PUBKEYS must be valid JSON (an array of hex strings): ${detail}.`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new ConfigError(
+      "ELMER_OPERATOR_PUBKEYS must be a JSON array of hex public keys.",
+    );
+  }
+  const out: string[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "string") {
+      throw new ConfigError(
+        "ELMER_OPERATOR_PUBKEYS entries must be hex strings " +
+          "(operators' MeshCore companion-node public keys).",
+      );
+    }
+    const trimmed = entry.trim();
+    if (!/^[0-9a-f]{12,}$/i.test(trimmed)) {
+      throw new ConfigError(
+        `ELMER_OPERATOR_PUBKEYS entry "${entry}" is not a valid hex public key ` +
+          "— must be 12 or more hex characters (a 6-byte prefix is the floor).",
+      );
+    }
+    out.push(trimmed);
+  }
+  return out;
 }
 
 /**

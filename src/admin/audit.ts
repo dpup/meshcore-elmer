@@ -44,7 +44,7 @@ import type { Clock, RiskTier } from "@dpup/meshcore-mcp";
 import { ADMIN_COMMANDS } from "@dpup/meshcore-mcp";
 
 import type { Authority } from "../config.js";
-import type { TurnAuthority } from "./authz.js";
+import type { AuthoritySource, TurnAuthority } from "./authz.js";
 
 /**
  * A compact view of the §8.4 turn context preserved on the audit record
@@ -91,6 +91,14 @@ export interface AdminAuditRecord {
   params?: unknown;
   /** Resolved §8.4 turn authority — `undefined` ⇒ no admin authority. */
   turnAuthority: TurnAuthority;
+  /**
+   * How the operator authority was granted (PRD §8.4 extended): the admin
+   * channel post, an operator-allowlisted DM, or the autonomous scheduled
+   * check. `undefined` ⇒ no authority on this turn (rejected). Lets the
+   * audit log answer "did this come from the admin channel or from
+   * operator-X's DM?" at a glance.
+   */
+  authoritySource: AuthoritySource;
   /**
    * The §8.6 required-authority value the policy returned, or `"unknown"`
    * for an unknown command (where the policy was not consulted).

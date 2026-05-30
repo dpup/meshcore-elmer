@@ -1,72 +1,62 @@
-# Trusted Operators — Design Spec
+# Operator authority by DM — PRD §8.4 extended
 
-**Status:** Phase 1 ready to build · Phase 2 blocked on a `meshcore-mcp` change
-**Companion to:** [PRD v0.8 (§8 Remote node administration)](./2026-05-26-initial-prd.md), [execution plan](./2026-05-29-execution-plan.md)
+**Status:** Phase 1 shipped · Phase 2 deferred, blocked on `@dpup/meshcore-mcp`
+**Companion to:** [PRD v0.8 (§8 Remote node administration)](./2026-05-26-initial-prd.md)
 
-A second source of mesh-side authority alongside the §8 admin channel. Where the
-admin channel grants **operator authority over remote admin commands**, a
-trusted-operator DM grants **per-call authority to provision the bridge's
-device-layer configuration**: joining additional MeshCore channels and (Phase 2)
-setting per-node admin credentials.
+A second path to **operator authority** alongside the §8.4 admin channel. The
+admin channel grants authority by *membership* (anyone with the channel secret);
+the DM path grants it by *identity* (specific MeshCore companion-node public
+keys, statically allowlisted).
 
-The use cases the maintainer wants supported, in their own words:
-
-> "I could use the DM to say 'join the SIERRA private channel with secret XXXXX'.
-> Or DM 'Here's the admin key for SIERRA Eagles Nest'."
+Both paths grant the same authority, against the same per-node policy table.
+Operator authority gates **every state-changing tool the bridge exposes** —
+`admin_command` today and `join_channel` today, with `set_node_password` to
+follow in Phase 2. There is *one* notion of operator; the source of authority
+just gets recorded in the audit log for accountability.
 
 ---
 
 ## 1. Threat model
 
-PRD §8.1 already says: *"The agent's inputs are mesh messages: arbitrary,
-attacker-influenceable text from anyone with a radio in range. An agent that
-reads untrusted radio traffic *and* can issue privileged commands to shared
-infrastructure is a prompt-injection surface."*
+PRD §8.1's original framing carries over: agent inputs are arbitrary
+attacker-influenceable mesh text. The DM extension adds three defense layers:
 
-Trusted operators raise the stakes — there is now a *category* of mesh input
-that carries authority. Three defense layers, mirroring §8.3:
+- **Sender authentication via DM decrypt-verify.** `decryptVerified === true`
+  on a `kind: "contact"` event means the device decrypted the frame, which
+  (per MeshCore's crypto) authenticates the sender as the holder of the
+  corresponding identity key. The bridge keys off this verification.
+- **Static allowlist.** Operator pubkeys come only from
+  `ELMER_OPERATOR_PUBKEYS`; never inferred from traffic. Same posture as
+  `ELMER_ADMIN_CHANNEL` (PRD §8.7).
+- **Venue rules.** An allowlisted operator posting on a public channel does
+  not carry operator authority on *that turn*. Operators speak ops on ops
+  venues (admin channel post, or DM); everywhere else is conversation.
 
-- **Sender authentication via DM decrypt-verify.** A MeshCore DM is encrypted
-  to the recipient's key; `decryptVerified === true` on a `contact`
-  `TrafficEvent` means the device successfully decrypted, which (per MeshCore's
-  crypto) authenticates the sender as a holder of the corresponding identity
-  key. The trust decision keys off this verification.
-- **Static allowlist.** Trusted operator public keys come *only* from
-  configuration (`ELMER_TRUSTED_OPERATORS`). Never inferred from traffic. Same
-  posture as `ELMER_ADMIN_CHANNEL` (PRD §8.7).
-- **Layered enforcement.** Tool layer (Layer 2) gates the trusted-op tools at
-  the executor seam; the agent prompt (Layer 1) is advisory. The agent cannot
-  call these tools from anywhere that the bridge doesn't recognize as a
-  trusted-op turn, regardless of what the agent intends.
+Out-of-scope:
 
-Out-of-scope risks (must be addressed out-of-band):
-
-- **Compromised operator key.** If a companion node is stolen, the attacker
-  acts as that operator. Revocation is done by editing the config and
-  restarting (same as removing a node from the admin allowlist).
-- **Malicious-but-trusted operator.** A trusted operator can intentionally
-  misuse the granted authority. The audit log (PRD §8.7) is the
-  accountability mechanism.
+- **Stolen operator key.** Revoke by editing config and restarting.
+- **Malicious-but-trusted operator.** Audit log is the accountability path.
 
 ---
 
-## 2. Trust resolution
+## 2. Unified authority model
 
-A turn carries trusted-operator authority iff **all** of:
+A turn resolves to `operator` if **either**:
 
-1. `ctx.kind === "contact"` — it's a direct message, not a channel post.
-2. `ctx.decryptVerified === true` — the device decrypted the frame, proving
-   the sender's identity key.
-3. `ctx.contactKey` is a **case-insensitive hex prefix** of *some entry* in
-   `config.trustedOperators`.
+1. **Admin-channel path** (`AuthoritySource: "admin-channel"`): the turn is a
+   decrypt-verified channel post whose `channelIdx === adminChannelIdx`.
+2. **Operator-DM path** (`AuthoritySource: "operator-dm"`): the turn is a
+   decrypt-verified DM whose `contactKey` prefix-matches an entry in
+   `operatorPubkeys`. Match is case-insensitive and bidirectional (either
+   side may be the prefix of the other — the device layer emits `sender` as
+   a `pubKeyPrefix`, the allowlist may carry full pubkeys).
 
-The prefix match mirrors the existing self-echo layer-2 logic in
-`src/meshcore/filter.ts` (`TrafficEvent.sender` arrives as a `pubKeyPrefix`
-from `meshcore-mcp`, not the full 64-hex pubkey).
+`autonomous` and `undefined` resolve as before. There is **no extension to
+admin/autonomous semantics**.
 
-A new pure helper `isTrustedOperator(ctx, allowlist)` lives in
-`src/admin/trusted.ts` and is unit-tested with a (kind × decryptVerified ×
-prefix-match) table.
+Implementation: `src/admin/authz.ts::resolveTurnAuthority` returns a
+`ResolvedAuthority` struct (`authority` + `source`). The `decide` table is
+unchanged.
 
 ---
 
@@ -74,205 +64,199 @@ prefix-match) table.
 
 | Env var | Shape | Default | Validation |
 |---|---|---|---|
-| `ELMER_TRUSTED_OPERATORS` | JSON array of hex pubkeys | `[]` | Each element must be `/^[0-9a-f]+$/i` ≥ 12 hex chars (one byte of full-key matches is too permissive); rejected with a legible `ConfigError`. |
+| `ELMER_OPERATOR_PUBKEYS` | JSON array of hex pubkeys (or prefixes ≥ 12 hex chars) | `[]` | Each entry `/^[0-9a-f]{12,}$/i`; rejected with a legible `ConfigError`. Empty array closes the DM path. |
 
-Loaded once at startup, validated, threaded through the executor wrap.
-**Never** modified from mesh traffic.
-
-`ElmerConfig.trustedOperators: readonly string[]` carries it.
+Loaded once at startup, validated, threaded into `withAdminAuthz` via
+`WithAdminAuthzInputs.operatorPubkeys`.
 
 ---
 
-## 4. Phase 1 — `join_channel`
+## 4. Phase 1 — `join_channel` (shipped)
 
-The cleaner of the two use cases because **the new channel slot persists on
-the radio** via `meshcore-mcp.set_channel`. No bridge-side state, no
-`meshcore-mcp` runtime changes. A bridge restart finds the slot already on the
-device.
+Operator DM (or admin-channel post): *"Join the SIERRA channel with secret
+7f3a…"* — bot calls `join_channel({ name: "SIERRA", secret: "7f3a…" })`,
+`meshcore-mcp.set_channel` writes the slot to the home radio's NVS, the slot
+persists across bridge restarts.
 
-### 4.1 New tool
+### 4.1 Tool surface
 
 ```ts
-// agent-facing custom tool def
 {
   type: "custom",
   name: "join_channel",
-  description:
-    "Add a private channel slot to the home radio so the bridge can " +
-    "decrypt traffic on it. `name` is the human label (e.g. \"SIERRA\"); " +
-    "`secret` is the 32-hex-char shared key the operator provides. " +
-    "Honored only from a direct message sent by a trusted operator " +
-    "(configured allowlist); declined from anywhere else. The slot " +
-    "persists on the radio across bridge restarts.",
+  description: "Add a private channel slot to the home radio so the bridge can decrypt traffic on it. (…)",
   input_schema: {
     type: "object",
     properties: {
-      name: { type: "string", description: "Channel display name." },
-      secret: {
-        type: "string",
-        description: "32-hex-character shared channel key.",
-      },
-      index: {
-        type: "number",
-        description:
-          "Optional slot index; omit to use the next free slot.",
-      },
+      name:   { type: "string" },
+      secret: { type: "string" },     // 32 hex chars; runtime parser enforces
+      index:  { type: "number" },     // optional; next-free if omitted
     },
     required: ["name", "secret"],
   },
 }
 ```
 
-Delegates to `mcp.setChannel({ name, secret, index? })` (the existing
-`@dpup/meshcore-mcp` `set_channel` tool — already wired in Phase-1's item-1
-PR). Returns a short summary.
+Executor delegates to `MeshcoreMcpClient.setChannel`. The runtime parser
+in `src/agent/tools.ts` enforces `/^[0-9a-f]{32}$/i` on `secret` before
+the call — malformed input becomes an `error:` `ToolResult`, never a
+device call.
 
-### 4.2 Authz wrap
+### 4.2 Gate
 
-`src/admin/trusted-authz.ts` exports `withTrustedOperatorAuthz(inner, opts)`
-modeled on `withAdminAuthz` from M8.
+`withAdminAuthz` intercepts `join_channel` and routes through a dedicated
+helper (`handleJoinChannel`). Tier is hardcoded `"config"`; required
+authority is hardcoded `"operator"` (no per-node policy lookup — the action
+targets the home radio only and is locally reversible via `delete_channel`).
 
-For each `inner(name, input, ctx)`:
+Decisions:
 
-- If `name !== "join_channel"` → pass through to `inner`.
-- Resolve `isTrusted = isTrustedOperator(ctx, opts.trustedOperators)`.
-- If not trusted → error-shaped `ToolResult` (`"error: join_channel rejected:
-  not a trusted-operator DM (kind=…, verified=…)"`); inner never called;
-  audit record written.
-- If trusted → call `inner(name, input, ctx)`; audit record written.
+- `resolved.authority === "operator"` → execute, audit `decision:"allow"`,
+  `outcome:"executed"`, with `resultSummary` from the device.
+- Otherwise → error-shaped `ToolResult`, audit `decision:"rejected"`,
+  `outcome:"rejected"`, with `rejectReason` explaining why.
 
-The wrap never throws. Audit records reuse `AdminAuditRecord` from
-`src/admin/audit.ts` (same JSON-lines `meshcore-elmer-audit:` stream) with
-`command: "join_channel"`, `tier: "config"` (registry-aligned), and a
-`triggeringSender` field showing the operator key prefix.
+Never throws.
 
-### 4.3 Composition
+### 4.3 Audit shape change
 
-Insert one new wrap above M8 in `src/index.ts`. The wraps are orthogonal —
-each intercepts only its own tool name and passes everything else through.
+`AdminAuditRecord` gains:
 
-```
-createTools.executor
-  → withTrustedOperatorAuthz   ← NEW (gates join_channel)
-    → withAdminAuthz           ← M8 (gates admin_command)
-      → coalescer.wrappedExecutor   ← M5 (channel-budget refractory)
+```ts
+authoritySource: "admin-channel" | "operator-dm" | "autonomous" | undefined;
 ```
 
-### 4.4 Prompt addition
+`undefined` for rejection paths where no authority was granted. Every
+existing record path (six in `withAdminAuthz` plus the new
+`handleJoinChannel` paths) writes it.
 
-A short paragraph appended to the existing "Remote node administration"
-section of `src/agent/prompt.ts`:
+### 4.4 Prompt language
 
-> Direct messages from your **trusted operators** carry authority for the
-> bridge's own provisioning. Specifically: when a trusted operator DMs you a
-> request to join a private channel (e.g. *"join the SIERRA private channel
-> with secret 7f3a…"*), call `join_channel({ name: "SIERRA", secret: "7f3a…" })`
-> and the bridge will add the slot to the home radio. The bridge structurally
-> rejects this tool when called from anywhere else — public channels,
-> untrusted DMs, scheduled checks — so you don't have to guess. If you're not
-> sure whether the sender is trusted, just attempt the call: the bridge's
-> response is the answer.
+The "Remote node administration" section of `src/agent/prompt.ts` now
+explains both paths to operator authority, the "operators speak ops on ops
+venues" rule, and the new `join_channel` provisioning use case in agent-
+voice prose. (The existing untrusted-input warning still applies — config
+defines authority, not traffic.)
 
 ### 4.5 Tests
 
-- **`src/admin/trusted.ts`** unit test: table of `(kind × decryptVerified ×
-  prefix-match)` cases covering exact match, prefix match, no match, missing
-  contactKey, channel turn, autonomous turn, unverified contact.
-- **`src/admin/trusted-authz.ts`** unit test (parallel to
-  `test/admin/index.test.ts`): pass-through for non-`join_channel`; allow +
-  audit on trusted ctx; reject + audit on untrusted ctx; the inner is never
-  called on reject; audit records have the right shape.
-- **Integration**: a sim DM from an allowlisted contact → `join_channel`
-  executes and the sim observes `set_channel` on the radio. Same DM from a
-  non-allowlisted contact → rejected at the wrap, no device call.
+- **`test/admin/authz.test.ts`** — extended table over (channel × DM ×
+  autonomous) × (admin-channel match × operator-pubkey match × verified).
+  Pins the operators-on-public-channel rule.
+- **`test/admin/join-channel.test.ts`** — production wiring (sim-backed
+  mcp, real `createTools`, real `withAdminAuthz`, no test-side wrap).
+  Drives:
+  - operator DM → executes, sim sees `set_channel`, audit
+    `authoritySource:"operator-dm"`,
+  - admin-channel post → executes, audit `authoritySource:"admin-channel"`,
+  - non-allowlisted DM → rejected, sim sees nothing, audit
+    `authoritySource:undefined`,
+  - operator on a non-admin channel → rejected,
+  - autonomous turn → rejected.
 
-### 4.6 Scope estimate
+### 4.6 Composition (production)
 
-~300 LoC including tests. Comparable to M7.
+```
+createTools(...).executor              ← M3 facade (8 tools incl. join_channel)
+  → withAdminAuthz({ adminChannelIdx, operatorPubkeys, … })   ← gates admin_command + join_channel
+    → createCoalescer({ executor: guarded, … })               ← M5 channel-budget refractory
+```
+
+Wraps are orthogonal: each intercepts only its own tool names and passes
+everything else through. `set_node_password` slots into `withAdminAuthz`
+the same way in Phase 2.
 
 ---
 
 ## 5. Phase 2 — `set_node_password` (deferred)
 
-The use case ("Here's the admin key for SIERRA Eagles Nest") requires the
-bridge to update a node's admin login credential at runtime so subsequent
-`admin_command` calls against that node use it. Two real obstacles need to be
-resolved before this is shippable.
+Use case: an operator DMs *"Here's the admin password for Eagles Nest: …"*
+and the bridge updates the credential meshcore-mcp uses for that node's
+admin login on subsequent `admin_command` calls.
 
-### 5.1 Obstacle A — `meshcore-mcp` reads credentials only at process start
+**Blocked on a `@dpup/meshcore-mcp` API.** The library currently reads
+credentials only at process start (`MESHCORE_LOGIN_PASSWORD` /
+`MESHCORE_NODE_PASSWORDS` env vars, or their `*_FILE` variants). Runtime
+updates can't reach the device-layer login without a subprocess restart.
 
-The `MESHCORE_LOGIN_PASSWORD` / `MESHCORE_NODE_PASSWORDS` env vars (and their
-`*_FILE` variants) are loaded once into a `CredentialsProvider` at
-`meshcore-mcp` startup. Subsequent updates can't reach the device-layer login
-without a restart of the subprocess.
+### 5.1 Proposed `meshcore-mcp` addition
 
-**The clean fix is in `meshcore-mcp`, not here:** add an MCP tool
-`set_credential({ node, password })` that writes through to the running
-`CredentialsProvider`. With that tool present, Phase 2 of this spec collapses
-to:
+```
+Tool name:   set_credential
+Inputs:      node (string), password (string)
+Description: Update the `CredentialsProvider`'s entry for `node`. Subsequent
+             admin login attempts against that node use the new value
+             immediately. `secret: true` on the registry entry — params
+             must redact in the bridge's audit retention.
+Scope:       home + remote (this is bridge-side credential cache, not a
+             device command).
+Tier:        sensitive
+Annotations: { readOnlyHint:false, destructiveHint:false, idempotentHint:true }
+```
 
-- Bridge defines `set_node_password({ node, password })` as a custom tool.
-- The trusted-authz wrap (Phase 1's `withTrustedOperatorAuthz`) extends to
-  also gate `set_node_password`.
-- The executor delegates to `meshcore-mcp.set_credential`.
-- No bridge-side credential storage — `meshcore-mcp` owns the secret.
+The `secret: true` flag piggybacks the existing `ADMIN_COMMANDS` secret-
+redaction mechanism — meshcore-mcp surfaces it in its registry; the
+bridge's audit sink redacts `params` and `resultSummary` on records keyed
+on that flag (see `src/admin/audit.ts`).
 
-Maintainer is taking this on in the `meshcore-mcp` repo. Until that lands,
-Phase 2 is paused.
+### 5.2 Bridge-side, once the tool lands
 
-### 5.2 Obstacle B — Persistence shape (if it ever happens here)
+Phase 2 collapses to:
 
-If for some reason we end up needing bridge-side credential storage anyway
-(e.g. operator wants credentials to survive a `meshcore-mcp` restart), the
-state file would need to be:
+1. Add `SET_NODE_PASSWORD` to `TOOL_NAMES`; define the `CustomToolDef` and
+   the parser; executor delegates to `meshcore-mcp.set_credential`.
+2. Extend `withAdminAuthz` to intercept `set_node_password` (one more
+   helper paralleling `handleJoinChannel`). Tier `"sensitive"`, required
+   authority `"operator+confirm"` — this routes through the M7 confirmation
+   flow even for operators, because a wrong password is unrecoverable
+   without out-of-band intervention.
+3. Update the prompt to explain the use case.
+4. Tests in the same shape as `test/admin/join-channel.test.ts`.
 
-- a **separate** file from `.elmer-state.json` (different sensitivity tier);
-- `0o600` minimum;
-- encrypted at rest (operator-supplied key from env var);
-- gitignored;
-- documented as a real secret store the operator owns.
+No bridge-side credential storage — the secret lives entirely on the
+`meshcore-mcp` side.
 
-This is enough surface to justify a follow-up spec rather than a bullet here.
-Flagging only so it doesn't get glossed over if the `meshcore-mcp` fix
-doesn't land.
+### 5.3 If runtime credential update doesn't land
 
-### 5.3 Trusted-DM auth boundary
+The fallback is bridge-side persistent credential storage:
 
-A trusted-op DM authorizes only the new provisioning tools (`join_channel`
-in Phase 1; `set_node_password` in Phase 2). It **does not** grant operator
-authority over `admin_command` — that boundary stays with the admin channel
-(PRD §8.4). Reduces blast radius: a stolen operator companion node can
-provision new channels (annoying, recoverable) but can't reboot or radio-
-reconfigure remote infrastructure on its own.
+- separate file from `.elmer-state.json` (sensitivity tier);
+- `0o600` minimum, encrypted at rest with an operator-supplied key;
+- documented as a secret store the operator owns;
+- bridge writes through on a `set_node_password` call;
+- bridge restarts `meshcore-mcp` subprocess on credential change (loses
+  live-traffic subscription momentarily — operationally unpleasant).
 
----
-
-## 6. Open questions / decisions logged here for the record
-
-1. **Pubkey allowlist format** — full 64-hex pubkey or hex prefix?
-   **Decision: prefix.** `TrafficEvent.sender` arrives as a `pubKeyPrefix`
-   from `meshcore-mcp`, and self-echo layer 2 already prefix-matches. Hex
-   prefix ≥ 12 chars (6 bytes) is the working floor — short enough to be
-   convenient, long enough that collisions are vanishingly unlikely.
-
-2. **Audit stream** — separate file or piggyback on the existing M8 audit?
-   **Decision: piggyback.** One `meshcore-elmer-audit:` JSON stream for "all
-   structural authority decisions" is easier to grep and aligns with the M8
-   sink. Each record carries `command: "join_channel" | "set_node_password"`
-   alongside the M8 admin commands.
-
-3. **Trust ≠ admin authority.** Trusted-op DMs do not get operator authority
-   over remote `admin_command`s. The admin-channel gate (§8.4) keeps that
-   boundary. (See §5.3 above.)
+This is more surface than I want to design before the cleaner path is
+ruled out. Phase 2 stays paused until the `meshcore-mcp` `set_credential`
+tool lands or is rejected.
 
 ---
 
-## 7. Build order recommendation
+## 6. Decision log
 
-When ready to implement:
+1. **Pubkey allowlist format**: hex prefix ≥ 12 chars. Bidirectional
+   prefix-match against `TrafficEvent.sender` (which is itself often a
+   `pubKeyPrefix`). Same convention self-echo layer 2 uses.
+2. **Audit stream**: piggyback on `meshcore-elmer-audit:` JSON-lines. One
+   sink for all structural authority decisions is easier to grep and
+   aligns with the M8 audit shape.
+3. **Trust ≠ admin authority** — *retired*. The unified model collapses
+   them: an operator (via either path) gets `"operator"` authority, full
+   stop. Per-tool risk is handled by the per-node policy table for
+   `admin_command` and by hardcoded required-authority for `join_channel`
+   / `set_node_password`.
+4. **One allowlist, no role-based access** for the foreseeable future. If
+   we ever need per-tool subsets ("operator-X can join channels but not
+   reboot remotes"), it grows from this same `operatorPubkeys` config into
+   a small RBAC table — but we haven't hit a real need yet.
 
-1. **Phase 1 in this repo** — entirely self-contained; ships without any
-   `meshcore-mcp` changes since `set_channel` is already exposed.
-2. **`meshcore-mcp` work** — add the `set_credential` tool (maintainer).
-3. **Phase 2 in this repo** — short follow-up adding `set_node_password` to
-   the M3 facade and extending `withTrustedOperatorAuthz` to gate it.
+---
+
+## 7. Build order
+
+1. **Phase 1 (this repo) — DONE.**
+2. **`@dpup/meshcore-mcp` `set_credential` tool — maintainer.**
+3. **Phase 2 (this repo)** — short follow-up adding `set_node_password`,
+   the new tool def + parser + executor, the extension to
+   `withAdminAuthz`, prompt update, and tests.

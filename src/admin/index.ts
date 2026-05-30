@@ -102,6 +102,14 @@ export interface WithAdminAuthzInputs {
    */
   adminChannelIdx: number | undefined;
   /**
+   * Operator pubkey allowlist — the second source of operator authority
+   * (PRD §8.4 extended; `docs/plans/2026-05-31-trusted-operators.md`). A
+   * verified DM whose sender matches an entry here resolves to operator
+   * authority, same as a verified admin-channel post. Empty array ⇒ DM
+   * path is closed; admin-channel remains the only operator venue.
+   */
+  operatorPubkeys: readonly string[];
+  /**
    * The home node's advertised name (`MeshSurvey.home.name`). Threaded
    * through to the audit record's trigger context and used by the
    * {@link PreviewBuilder} for the home-targeted preview lookup.
@@ -138,22 +146,33 @@ export function withAdminAuthz(
   inner: ToolExecutor,
   inputs: WithAdminAuthzInputs,
 ): ToolExecutor {
+  const resolveOpts = {
+    adminChannelIdx: inputs.adminChannelIdx,
+    operatorPubkeys: inputs.operatorPubkeys,
+  };
   return async (name, input, ctx): Promise<ToolResult> => {
+    // Two operator-gated tools at present: admin_command and join_channel.
+    // Everything else passes through unchanged. set_node_password joins this
+    // list in Phase 2 (see docs/plans/2026-05-31-trusted-operators.md).
+    if (name === TOOL_NAMES.JOIN_CHANNEL) {
+      return handleJoinChannel(inner, inputs, resolveOpts, input, ctx);
+    }
     if (name !== TOOL_NAMES.ADMIN_COMMAND) {
-      // The M8 wrap owns admin only (plan §7 "M8" — "M8 owns admin only").
       return inner(name, input, ctx);
     }
 
     // ---- parse input shape -----------------------------------------------
     const parsed = parseAdminCommandInput(input);
     if (parsed.error !== undefined) {
+      const resolved = resolveTurnAuthority(ctx, resolveOpts);
       const rec: AdminAuditRecord = {
         ts: 0, // sink stamps via clock
         targetNode: parsed.targetNode ?? "",
         command: parsed.command ?? "",
         tier: "unknown",
         params: undefined,
-        turnAuthority: resolveTurnAuthority(ctx, inputs.adminChannelIdx),
+        turnAuthority: resolved.authority,
+        authoritySource: resolved.source,
         requiredAuthority: "unknown",
         decision: "rejected",
         rejectReason: parsed.error,
@@ -169,13 +188,15 @@ export function withAdminAuthz(
     // ---- step 1: tier classification (the registry) ----------------------
     if (!isKnownCommand(command)) {
       const reason = `unknown admin command "${command}"`;
+      const resolved = resolveTurnAuthority(ctx, resolveOpts);
       const rec: AdminAuditRecord = {
         ts: 0,
         targetNode,
         command,
         tier: "unknown",
         params,
-        turnAuthority: resolveTurnAuthority(ctx, inputs.adminChannelIdx),
+        turnAuthority: resolved.authority,
+        authoritySource: resolved.source,
         requiredAuthority: "unknown",
         decision: "rejected",
         rejectReason: reason,
@@ -196,13 +217,15 @@ export function withAdminAuthz(
       const reason =
         `target "${targetNode}" is not on the admin node allowlist ` +
         `(home is implicit; remote nodes must be configured)`;
+      const resolved = resolveTurnAuthority(ctx, resolveOpts);
       const rec: AdminAuditRecord = {
         ts: 0,
         targetNode,
         command,
         tier,
         params,
-        turnAuthority: resolveTurnAuthority(ctx, inputs.adminChannelIdx),
+        turnAuthority: resolved.authority,
+        authoritySource: resolved.source,
         requiredAuthority: "never",
         decision: "rejected",
         rejectReason: reason,
@@ -214,10 +237,8 @@ export function withAdminAuthz(
     }
 
     // ---- step 3: resolve turn authority ----------------------------------
-    const turnAuthority: TurnAuthority = resolveTurnAuthority(
-      ctx,
-      inputs.adminChannelIdx,
-    );
+    const resolvedAuthority = resolveTurnAuthority(ctx, resolveOpts);
+    const turnAuthority: TurnAuthority = resolvedAuthority.authority;
 
     // ---- step 4: policy lookup -------------------------------------------
     const requiredAuthority: Authority = inputs.policy.required(
@@ -236,6 +257,7 @@ export function withAdminAuthz(
         tier,
         params,
         turnAuthority,
+        authoritySource: resolvedAuthority.source,
         requiredAuthority,
         decision: "rejected",
         rejectReason: decision.reason,
@@ -263,6 +285,7 @@ export function withAdminAuthz(
           tier,
           params,
           turnAuthority,
+          authoritySource: resolvedAuthority.source,
           requiredAuthority,
           decision: "confirm-denied",
           rejectReason: reason,
@@ -297,6 +320,7 @@ export function withAdminAuthz(
           tier,
           params,
           turnAuthority,
+          authoritySource: resolvedAuthority.source,
           requiredAuthority,
           decision: "confirm-denied",
           rejectReason: reason,
@@ -316,6 +340,7 @@ export function withAdminAuthz(
           tier,
           params,
           turnAuthority,
+          authoritySource: resolvedAuthority.source,
           requiredAuthority,
           decision: "confirm-denied",
           rejectReason: reason,
@@ -335,6 +360,7 @@ export function withAdminAuthz(
         tier,
         params,
         turnAuthority,
+        authoritySource: resolvedAuthority.source,
         requiredAuthority,
         decision: "confirm-approved",
         trigger: triggerOf(ctx),
@@ -354,6 +380,7 @@ export function withAdminAuthz(
       tier,
       params,
       turnAuthority,
+      authoritySource: resolvedAuthority.source,
       requiredAuthority,
       decision: "allow",
       trigger: triggerOf(ctx),
@@ -368,6 +395,62 @@ export function withAdminAuthz(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Gate `join_channel` (PRD §8.4 extended). Operator authority is required;
+ * autonomous turns and unauthenticated DMs reject. There is no per-node
+ * policy table to consult (the action targets the home radio only and is
+ * locally reversible via `delete_channel`); a single
+ * `requiredAuthority: "operator"` decision drives the gate.
+ *
+ * Every branch writes one {@link AdminAuditRecord} with `command:
+ * "join_channel"`, `tier: "config"`, the resolved
+ * {@link AuthoritySource}, and the outcome. The wrap never throws.
+ */
+async function handleJoinChannel(
+  inner: ToolExecutor,
+  inputs: WithAdminAuthzInputs,
+  resolveOpts: {
+    adminChannelIdx: number | undefined;
+    operatorPubkeys: readonly string[];
+  },
+  input: unknown,
+  ctx: TurnContext,
+): Promise<ToolResult> {
+  const resolved = resolveTurnAuthority(ctx, resolveOpts);
+  const baseRec = {
+    ts: 0 as const,
+    targetNode: inputs.homeNodeName,
+    command: "join_channel" as const,
+    tier: "config" as const,
+    turnAuthority: resolved.authority,
+    authoritySource: resolved.source,
+    requiredAuthority: "operator" as const,
+    trigger: triggerOf(ctx),
+  };
+
+  if (resolved.authority !== "operator") {
+    const reason =
+      "join_channel requires operator authority — either a verified " +
+      "admin-channel post or a DM from an allowlisted operator";
+    safeAudit(inputs, {
+      ...baseRec,
+      decision: "rejected",
+      rejectReason: reason,
+      outcome: "rejected",
+    });
+    return errorResult(`join_channel rejected: ${reason}`);
+  }
+
+  const result = await inner(TOOL_NAMES.JOIN_CHANNEL, input, ctx);
+  safeAudit(inputs, {
+    ...baseRec,
+    decision: "allow",
+    outcome: "executed",
+    resultSummary: result.content,
+  });
+  return result;
+}
 
 /** Parsed `admin_command` input + a one-line error string on a bad shape. */
 interface ParsedAdminInput {
