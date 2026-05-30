@@ -254,6 +254,15 @@ export interface BridgeInputs {
    */
   onError?: (err: unknown) => void;
   /**
+   * Optional observability hook fired once per filter-survivor
+   * {@link TrafficEvent}, **before** the bridge pushes it into the sink.
+   * The entrypoint uses it to log a one-line summary per inbound event for
+   * field debugging; tests leave it undefined and the bridge stays silent.
+   * Invoked synchronously; a throw here is routed through {@link onError}
+   * and does not block ingestion (the next event still runs).
+   */
+  onInboundEvent?: (event: TrafficEvent) => void;
+  /**
    * Optional injected {@link WindowSink}. M4 default: a freshly-constructed
    * {@link trivialWindowSink} closed over `session`/`executor`. M5 passes a
    * real `Coalescer` — its `push`/`flush` shape is identical, and it owns
@@ -381,6 +390,15 @@ export class Bridge {
         if (this.inputs.onError !== undefined) this.inputs.onError(err);
       },
       onRelevantEvent: (event) => {
+        // Observability hook fires first — a throw here goes through onError
+        // and does NOT block the push (logging must never break ingestion).
+        if (this.inputs.onInboundEvent !== undefined) {
+          try {
+            this.inputs.onInboundEvent(event);
+          } catch (err) {
+            if (this.inputs.onError !== undefined) this.inputs.onError(err);
+          }
+        }
         // Synchronous push — the sink itself decides whether/when to fire a
         // turn (M4: immediately; M5: per-thread debounce). The push must not
         // back-pressure ingestion, so the bridge does not await it.

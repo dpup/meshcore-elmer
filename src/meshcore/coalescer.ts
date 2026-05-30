@@ -146,6 +146,32 @@ export interface CoalescerInputs {
   clock: Clock;
   /** Diagnostic hook for a session/SDK throw or an executor failure. */
   onError?: (err: unknown) => void;
+  /**
+   * Optional observability hook fired once per coalesced window fire —
+   * **before** `runTurn` is enqueued. Carries the thread key, the number
+   * of events in the window, and whether the window was opened on the
+   * priority lane. The entrypoint uses it to log one line per turn for
+   * field debugging; tests leave it undefined.
+   */
+  onTurnFired?: (info: {
+    threadKey: string;
+    eventCount: number;
+    isPriority: boolean;
+  }) => void;
+  /**
+   * Optional observability hook fired after the executor returns for every
+   * tool call the agent issued — **including** sends short-circuited by
+   * refractory at the coalescer's own wrap (so an operator can see
+   * "send_mesh_message blocked by refractory" lines even though the inner
+   * facade was never reached). Tests leave it undefined.
+   */
+  onToolResult?: (info: {
+    name: string;
+    input: unknown;
+    result: ToolResult;
+    /** `true` when the coalescer's refractory wrap short-circuited the call. */
+    refractoryBlocked: boolean;
+  }) => void;
   /** Tunables (PRD §5.6). Defaults applied per-field. */
   tunables?: CoalescerTunables;
 }
@@ -410,6 +436,25 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
    *    so the next `reply` outcome arms refractory.
    * 3. Every other tool name passes through unchanged.
    */
+  /**
+   * Fire the optional observability hook for one completed tool dispatch.
+   * Wrapped in a try/catch + onError route so a logging throw never breaks
+   * the executor seam (logging must never block a turn).
+   */
+  const notifyToolResult = (info: {
+    name: string;
+    input: unknown;
+    result: ToolResult;
+    refractoryBlocked: boolean;
+  }): void => {
+    if (inputs.onToolResult === undefined) return;
+    try {
+      inputs.onToolResult(info);
+    } catch (err) {
+      if (inputs.onError !== undefined) inputs.onError(err);
+    }
+  };
+
   const wrappedExecutor: ToolExecutor = async (
     name,
     input,
@@ -418,11 +463,13 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     if (name === TOOL_NAMES.SEND_MESH_MESSAGE) {
       const threadKey = threadKeyOfContext(ctx);
       if (threadKey !== undefined && !canTransmit(threadKey)) {
-        return {
+        const result: ToolResult = {
           content:
             `error: send_mesh_message blocked by refractory cooldown on thread ` +
             `${threadKey} — wait for the cooldown to elapse or report ignore/hold`,
         };
+        notifyToolResult({ name, input, result, refractoryBlocked: true });
+        return result;
       }
       const result = await inputs.executor(name, input, ctx);
       if (
@@ -431,9 +478,12 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
       ) {
         noteTransmit(threadKey);
       }
+      notifyToolResult({ name, input, result, refractoryBlocked: false });
       return result;
     }
-    return inputs.executor(name, input, ctx);
+    const result = await inputs.executor(name, input, ctx);
+    notifyToolResult({ name, input, result, refractoryBlocked: false });
+    return result;
   };
 
   /**
@@ -466,6 +516,21 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     t.priority = false;
     t.turnInFlight = true;
     t.transmittedThisTurn = false;
+
+    // Observability hook: one notification per window fire, before runTurn
+    // is enqueued onto the chain. Wrapped so a logger throw doesn't block
+    // the dispatch.
+    if (inputs.onTurnFired !== undefined) {
+      try {
+        inputs.onTurnFired({
+          threadKey: t.key,
+          eventCount: snapshot.length,
+          isPriority: wasPriority,
+        });
+      } catch (err) {
+        if (inputs.onError !== undefined) inputs.onError(err);
+      }
+    }
 
     chain = chain.then(async () => {
       activeTurnKey = t.key;

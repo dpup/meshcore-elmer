@@ -40,7 +40,7 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import { SystemClock } from "@dpup/meshcore-mcp";
-import type { Clock } from "@dpup/meshcore-mcp";
+import type { Clock, TrafficEvent } from "@dpup/meshcore-mcp";
 
 import {
   ensureAgent,
@@ -48,6 +48,7 @@ import {
   ensureSession,
 } from "./agent/bootstrap.js";
 import { ManagedAgentSession } from "./agent/managed-session.js";
+import type { ToolResult, TurnOutcome } from "./agent/session.js";
 import { SYSTEM_PROMPT } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
 import { createAudit } from "./admin/audit.js";
@@ -96,6 +97,59 @@ function persistIfChanged(
 /** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
 function logInfo(message: string): void {
   process.stderr.write(`meshcore-elmer: ${message}\n`);
+}
+
+/**
+ * Compact one-line summary of an inbound {@link TrafficEvent} — the format
+ * the observability hook (`Bridge.onInboundEvent`) emits to stderr. Short
+ * by design: an operator scanning the log wants to see "what arrived" at a
+ * glance, not a full JSON dump.
+ */
+function formatInboundEvent(event: TrafficEvent): string {
+  const where =
+    event.kind === "channel"
+      ? `channel${event.channelIdx !== undefined ? ` #${event.channelIdx}` : ""}`
+      : event.kind === "contact"
+        ? "dm"
+        : event.kind;
+  const parts = [`in ${where}`];
+  if (event.sender !== undefined) parts.push(`from=${event.sender}`);
+  parts.push(`at=${event.at}`);
+  if (event.text !== undefined) parts.push(`text=${JSON.stringify(event.text)}`);
+  return parts.join(" ");
+}
+
+/**
+ * Compact one-line summary of a tool dispatch result. Suppresses the
+ * `report_outcome` line because the decoded outcome is logged separately
+ * via the {@link loggedRecordOutcome} wrap and would otherwise double-print.
+ */
+function formatToolResult(
+  name: string,
+  input: unknown,
+  result: ToolResult,
+  refractoryBlocked: boolean,
+): string {
+  if (refractoryBlocked) {
+    return `tool ${name} → BLOCKED (refractory)`;
+  }
+  const ok = !result.content.startsWith("error:");
+  const tag = ok ? "ok" : "error";
+  // Compact agent-input echo for the most useful tools; everything else gets
+  // a short generic line so the log stays scannable.
+  if (name === "send_mesh_message" && typeof input === "object" && input !== null) {
+    const i = input as { target?: unknown; text?: unknown };
+    return `tool send_mesh_message target=${JSON.stringify(i.target)} text=${JSON.stringify(i.text)} → ${tag}`;
+  }
+  if (name === "admin_command" && typeof input === "object" && input !== null) {
+    const i = input as { target_node?: unknown; command?: unknown };
+    return `tool admin_command node=${JSON.stringify(i.target_node)} cmd=${JSON.stringify(i.command)} → ${tag}`;
+  }
+  if (name === "report_outcome") {
+    // Decoded outcome is logged via loggedRecordOutcome — skip the duplicate.
+    return "";
+  }
+  return `tool ${name} → ${tag}`;
 }
 
 /**
@@ -213,10 +267,19 @@ export async function main(): Promise<BootHandles> {
   // between createTools and attach are buffered and replayed on attach.
   const recorder = Bridge.createRecorder();
 
+  // Observability: one stderr line per outcome (`reply`/`ignore`/`hold` +
+  // the agent's reason). This is the most useful single signal when
+  // debugging "why didn't the bot reply?" — it surfaces the agent's
+  // own answer in one line per turn.
+  const loggedRecordOutcome: (outcome: TurnOutcome) => void = (outcome) => {
+    logInfo(`turn → ${outcome.decision}: ${outcome.reason}`);
+    recorder.recordOutcome(outcome);
+  };
+
   const { tools, executor } = createTools({
     mcp,
     eventLog,
-    recordOutcome: recorder.recordOutcome,
+    recordOutcome: loggedRecordOutcome,
   });
 
   // M8: read the home node's advertised name once at startup — the
@@ -379,6 +442,21 @@ export async function main(): Promise<BootHandles> {
     onError: (err) => {
       logError("coalescer turn error", err);
     },
+    // Observability: one line per coalesced-window fire.
+    onTurnFired: ({ threadKey, eventCount, isPriority }) => {
+      logInfo(
+        `window thread=${threadKey} events=${eventCount}` +
+          (isPriority ? " priority=true" : "") +
+          " → turn",
+      );
+    },
+    // Observability: one line per tool dispatch — including refractory blocks
+    // that never reach the inner facade. Suppress `report_outcome` because
+    // its decoded outcome is already logged via `loggedRecordOutcome`.
+    onToolResult: ({ name, input, result, refractoryBlocked }) => {
+      const line = formatToolResult(name, input, result, refractoryBlocked);
+      if (line !== "") logInfo(line);
+    },
     tunables: { priorityKeywords },
   });
 
@@ -410,6 +488,10 @@ export async function main(): Promise<BootHandles> {
     clock,
     sink: coalescer,
     supervisor,
+    // Observability: one line per filter-survivor inbound event.
+    onInboundEvent: (event) => {
+      logInfo(formatInboundEvent(event));
+    },
     onError: (err) => {
       // Failing turns / ingestion pulls must not tear the bridge down (PRD §3).
       logError("bridge error (turn or ingestion)", err);
