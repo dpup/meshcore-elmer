@@ -226,6 +226,38 @@ export function resolveAdminChannelIdx(
   return found?.index;
 }
 
+/**
+ * Compact fingerprint of a channel secret for the startup diagnostic
+ * line. Reveals length and the last 4 hex chars so operators can
+ * eyeball-compare against the same fingerprint on their mobile / a
+ * sibling node, without spilling the full key into the log.
+ *
+ * - Empty secret  → `secret-empty`
+ * - 1-4 chars     → `secret-len=N tail=<all>` (too short for tail to leak meaningfully)
+ * - 32 hex (16B)  → `secret-len=32 tail=…<4 hex>` (canonical MeshCore key)
+ * - Other lengths → `secret-len=N tail=…<4 hex>` (anything device-supplied)
+ *
+ * On a mismatch you'd see different `tail=` values; on a true match the
+ * fingerprints are byte-identical.
+ */
+function channelSecretFingerprint(secret: string): string {
+  if (secret.length === 0) return "empty";
+  if (secret.length <= 4) return `len=${secret.length} tail=${secret}`;
+  return `len=${secret.length} tail=…${secret.slice(-4)}`;
+}
+
+/**
+ * Boolean env parser shared with `src/config.ts::parseBoolean` — accepts
+ * `"true"`/`"1"`/`"yes"`/`"on"` (case-insensitive). Re-declared here so the
+ * entrypoint can read its own diagnostic-mode env var without threading it
+ * through `ElmerConfig` (it's a debug aid, not a runtime knob).
+ */
+function parseBoolean(raw: string | undefined): boolean {
+  if (raw === undefined) return false;
+  const v = raw.trim().toLowerCase();
+  return v === "true" || v === "1" || v === "yes" || v === "on";
+}
+
 /** Structured error log line to stderr. */
 function logError(message: string, err: unknown): void {
   const detail =
@@ -487,6 +519,24 @@ export async function main(): Promise<BootHandles> {
   let adminChannelIdx: number | undefined;
   try {
     const channels = await mcp.getChannels();
+    // Diagnostic line per slot: fingerprint by default; full secret only
+    // when ELMER_DUMP_CHANNEL_SECRETS=true (opt-in, for when fingerprints
+    // aren't enough to chase a "name + secret look the same but the
+    // devices don't see each other" mismatch).
+    const dumpFull = parseBoolean(process.env.ELMER_DUMP_CHANNEL_SECRETS);
+    for (const slot of channels) {
+      const fp = channelSecretFingerprint(slot.secret);
+      if (dumpFull) {
+        process.stderr.write(
+          `meshcore-elmer-channel-secret: index=${slot.index} ` +
+            `name=${JSON.stringify(slot.name)} secret=${slot.secret}\n`,
+        );
+      }
+      logInfo(
+        `channel slot index=${slot.index} ` +
+          `name=${JSON.stringify(slot.name)} secret-${fp}`,
+      );
+    }
     adminChannelIdx = resolveAdminChannelIdx(config.adminChannel, channels);
     if (adminChannelIdx === undefined) {
       logInfo(
