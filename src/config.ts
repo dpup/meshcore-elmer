@@ -117,6 +117,19 @@ export interface ElmerConfig {
   adminPolicy: Record<string, Partial<Record<RiskTier, Authority>>>;
 
   /**
+   * When `true` (default), the bridge transmits one short "online" notice
+   * on the admin channel immediately after `bridge.start()` so operators
+   * monitoring the channel know the bridge came up — useful in dev and
+   * after a planned restart. Skipped when the admin channel didn't resolve
+   * (no venue to announce on) and when the send fails (logged, not fatal).
+   *
+   * Off-switch for production deploys with other observability that don't
+   * want a channel ping on every restart: set `ELMER_BROADCAST_ON_BOOT`
+   * to `"false"`.
+   */
+  broadcastOnBoot: boolean;
+
+  /**
    * Operator pubkey allowlist — the DM path to operator authority (PRD §8.4
    * extended, `docs/plans/2026-05-31-trusted-operators.md`). Each entry is
    * a hex public key (or prefix) of an authorized operator's companion
@@ -349,6 +362,11 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   admin-channel post (PRD §8.4 extended; see
  *   `docs/plans/2026-05-31-trusted-operators.md`). Empty by default — DM
  *   path closed.
+ * - `ELMER_BROADCAST_ON_BOOT` — when `"true"` (default), the bridge
+ *   transmits a flood advert and a one-line "online" notice on the admin
+ *   channel right after `bridge.start()`. Set to `"false"` to suppress
+ *   the announcements (production deploys with other observability may
+ *   prefer no channel ping per restart).
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -409,7 +427,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     supervisor: { intervalMs: supervisorIntervalMs },
     stateFile: readVar(env, "ELMER_STATE_FILE") ?? DEFAULT_STATE_FILE,
     cleanupOrphans: parseBoolean(readVar(env, "ELMER_CLEANUP_ORPHANS")),
+    broadcastOnBoot: parseBooleanDefaultTrue(
+      readVar(env, "ELMER_BROADCAST_ON_BOOT"),
+    ),
   };
+}
+
+/**
+ * Boolean env parser whose default (when absent or unrecognized) is
+ * `true`. Used for opt-out flags like `ELMER_BROADCAST_ON_BOOT` where
+ * the helpful default is on and the operator opts out explicitly.
+ */
+function parseBooleanDefaultTrue(raw: string | undefined): boolean {
+  if (raw === undefined) return true;
+  const v = raw.trim().toLowerCase();
+  return !(v === "false" || v === "0" || v === "no" || v === "off");
 }
 
 /**

@@ -234,6 +234,60 @@ function logError(message: string, err: unknown): void {
 }
 
 /**
+ * Boot announce: one flood advert + one short message on the admin
+ * channel, both as direct device-layer calls (no agent, no coalescer,
+ * no audit gate). Run once at the end of `main()` when
+ * `ELMER_BROADCAST_ON_BOOT` is on.
+ *
+ * **Advert** — the standard MeshCore identity broadcast (the same one
+ * the `admin_command(node, "advert")` tool drives). Floods mesh-wide
+ * so every reachable repeater refreshes its contact entry for the
+ * bridge's home node; cheap, and operators expect to see the bridge
+ * tick over after a restart.
+ *
+ * **Channel notice** — a one-line "elmer up" with the agent suffix and
+ * tool count, sent on the resolved admin channel. Skipped when the
+ * admin channel didn't resolve (no venue). Self-echo layer-2 keeps
+ * this from triggering a turn on the bridge itself.
+ *
+ * Both calls are wrapped: failures log + continue. A failed advert or
+ * channel send must not tear the bridge down — it just means operators
+ * miss the announce on this boot.
+ */
+async function broadcastBootNotice(args: {
+  mcp: MeshcoreMcpClient;
+  homeNodeName: string;
+  adminChannelIdx: number | undefined;
+  agentId: string;
+  toolCount: number;
+}): Promise<void> {
+  const { mcp, homeNodeName, adminChannelIdx, agentId, toolCount } = args;
+  try {
+    await mcp.admin(homeNodeName, "advert", { mode: "flood" });
+    logInfo("boot advert sent (flood) — contact lists refreshing mesh-wide");
+  } catch (err) {
+    logError("boot advert failed (non-fatal)", err);
+  }
+  if (adminChannelIdx === undefined) {
+    logInfo(
+      "skipping admin-channel boot notice — admin channel did not resolve",
+    );
+    return;
+  }
+  const agentTail = agentId.slice(-8);
+  const text = `elmer up. agent=${agentTail}, ${toolCount} tools, ${homeNodeName}`;
+  try {
+    await mcp.sendMessage(`#${adminChannelIdx}`, text);
+    logInfo(`boot notice sent on admin channel #${adminChannelIdx}`);
+  } catch (err) {
+    logError(
+      `failed to send boot notice on admin channel #${adminChannelIdx} (non-fatal)`,
+      err,
+    );
+  }
+}
+
+/**
  * Provision the admin channel at boot — the same device-layer
  * `set_channel` write that the runtime `join_channel` tool drives,
  * lifted to a single helper so both paths emit one
@@ -677,6 +731,22 @@ export async function main(): Promise<BootHandles> {
   logInfo(`starting bridge — sessionId=${sessionId} agentId=${agentId}`);
   await bridge.start();
   logInfo("bridge running");
+
+  // Boot announce: one flood advert + one short message on the admin
+  // channel so operators monitoring it know the bridge is up (e.g. after
+  // a planned restart). Both are direct device-layer calls — they
+  // bypass the agent, the coalescer's refractory, and the audit gate.
+  // Self-echo filtering (PRD §5.4 layer 2) keeps the bridge's own
+  // channel send from coming back through as a turn.
+  if (config.broadcastOnBoot) {
+    await broadcastBootNotice({
+      mcp,
+      homeNodeName,
+      adminChannelIdx,
+      agentId,
+      toolCount: tools.length,
+    });
+  }
 
   const shutdown = async (): Promise<void> => {
     logInfo("shutting down bridge");
