@@ -126,7 +126,11 @@ describe("Bridge — live smoke against ManagedAgentSession (gated on ANTHROPIC_
         model: "claude-sonnet-4-6",
         agentId: process.env["ELMER_AGENT_ID"],
         tools,
-        system: buildSystemPrompt({ messageMaxChars: 142 }),
+        system: buildSystemPrompt({
+          messageMaxChars: 142,
+          homeNodeName: "elmer-smoke",
+          adminChannel: { name: "elmer-admin", index: 1 },
+        }),
       });
       const environmentId = await ensureEnvironment(anthropic, {
         environmentId: process.env["ELMER_ENVIRONMENT_ID"],

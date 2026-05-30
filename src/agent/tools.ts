@@ -64,6 +64,7 @@ import type {
 export const TOOL_NAMES = {
   GET_NODE_STATUS: "get_node_status",
   GET_CONTACTS: "get_contacts",
+  GET_CHANNELS: "get_channels",
   GET_RECENT_ACTIVITY: "get_recent_activity",
   GET_TELEMETRY: "get_telemetry",
   SEND_MESH_MESSAGE: "send_mesh_message",
@@ -131,6 +132,7 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
   const tools: CustomToolDef[] = [
     GET_NODE_STATUS_DEF,
     GET_CONTACTS_DEF,
+    GET_CHANNELS_DEF,
     GET_RECENT_ACTIVITY_DEF,
     GET_TELEMETRY_DEF,
     sendMeshMessageDef,
@@ -148,6 +150,8 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
           return await handleGetNodeStatus(inputs.mcp);
         case TOOL_NAMES.GET_CONTACTS:
           return await handleGetContacts(inputs.mcp);
+        case TOOL_NAMES.GET_CHANNELS:
+          return await handleGetChannels(inputs.mcp);
         case TOOL_NAMES.GET_RECENT_ACTIVITY:
           return await handleGetRecentActivity(inputs.eventLog, input);
         case TOOL_NAMES.GET_TELEMETRY:
@@ -210,6 +214,25 @@ const GET_CONTACTS_DEF: CustomToolDef = {
     "Survey the mesh — the home node plus the known contact roster with " +
     "last-heard times. Read-only, no airtime. Useful for spotting a quiet node " +
     "or resolving a name to a key.",
+  input_schema: {
+    type: "object",
+    properties: {},
+  },
+};
+
+const GET_CHANNELS_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.GET_CHANNELS,
+  description:
+    "Enumerate the channel slots configured on the home radio (slot index + " +
+    "display name only). Read-only, no airtime. Use this to answer " +
+    "questions about what channels the bridge knows, to confirm a name " +
+    "matches a slot, or to verify whether the admin channel resolved at " +
+    "startup. **The bridge intentionally never exposes channel secrets " +
+    "through this tool** — even on an operator-DM turn the secret is " +
+    "stripped before the result is summarized. If an operator needs to " +
+    "provision a private channel they don't already share with you, ask " +
+    "them to DM the secret to you and use `join_channel`.",
   input_schema: {
     type: "object",
     properties: {},
@@ -484,6 +507,19 @@ async function handleGetContacts(
 ): Promise<ToolResult> {
   const survey = await mcp.surveyMesh();
   return { content: summarizeSurvey(survey) };
+}
+
+/**
+ * `get_channels` — read the home radio's channel slot roster. The
+ * summarizer explicitly **drops the secret** field on each slot: the
+ * bridge does not surface channel secrets through any agent-visible
+ * surface, regardless of turn authority.
+ */
+async function handleGetChannels(
+  mcp: MeshcoreMcpClient,
+): Promise<ToolResult> {
+  const slots = await mcp.getChannels();
+  return { content: summarizeChannels(slots) };
 }
 
 /** `get_recent_activity` — read the local event log (NOT meshcore-mcp). */
@@ -985,6 +1021,22 @@ function summarizeNodeHealth(h: NodeHealth): string {
     parts.push(`degraded=[${h.degraded.join(",")}]`);
   }
   return parts.join(" ");
+}
+
+/**
+ * Summarize the channel-slot roster. **Names + indices only** — the
+ * `secret` field that `meshcore-mcp` returns is dropped here on
+ * purpose. The agent must never see channel secrets.
+ */
+function summarizeChannels(
+  slots: readonly { index: number; name: string }[],
+): string {
+  if (slots.length === 0) return "no channels configured";
+  const head = `channels=${slots.length}`;
+  const lines = slots.map(
+    (c) => `  - index=${c.index} name=${JSON.stringify(c.name)}`,
+  );
+  return `${head}\n${lines.join("\n")}`;
 }
 
 function summarizeSurvey(s: MeshSurvey): string {

@@ -39,7 +39,7 @@ import { createTools } from "../../src/agent/tools.js";
 import type { CustomToolDef } from "../../src/agent/session.js";
 
 /**
- * Build the ten facade tools the bridge actually ships. The factory needs an
+ * Build the eleven facade tools the bridge actually ships. The factory needs an
  * `mcp`/`eventLog`/`recordOutcome` but **only the tool definitions** matter
  * here, not the executor — so a few cast-to-unknown stubs are fine; we never
  * call any of them.
@@ -78,11 +78,12 @@ function walk(
 describe("M3 facade tool schemas — API compatibility (regression)", () => {
   const tools = facadeTools();
 
-  it("ships exactly the ten facade tools", () => {
+  it("ships exactly the eleven facade tools", () => {
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         "admin_command",
         "forget_node_password",
+        "get_channels",
         "get_contacts",
         "get_node_status",
         "get_recent_activity",

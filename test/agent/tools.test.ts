@@ -25,6 +25,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  channel,
   contact,
   defineWorld,
   node,
@@ -95,13 +96,14 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
       },
     });
 
-    // The facade registers exactly the ten tools (PRD §7 plus the
+    // The facade registers exactly the eleven tools (PRD §7 plus the
     // operator-DM extension: join_channel + set_node_password +
-    // forget_node_password).
+    // forget_node_password, plus the get_channels read tool).
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         "admin_command",
         "forget_node_password",
+        "get_channels",
         "get_contacts",
         "get_node_status",
         "get_recent_activity",
@@ -202,6 +204,58 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
     const reportCall = fake.calls[2];
     expect(reportCall?.result?.content).toBe("ok");
     expect(reportCall?.result?.outcome).toEqual(scripted);
+  });
+
+  it("get_channels enumerates slots by name and index — and never echoes the secret", async () => {
+    // Spin up a world with a couple of named channel slots, including a
+    // private one with a known-distinguishable secret. The agent's view
+    // of `get_channels` must contain the index + name for each slot AND
+    // must NOT contain any character of any secret — operator authority
+    // does not entitle the agent to read channel keys, and this is the
+    // single load-bearing tool surface for that guarantee.
+    const knownSecret = "deadbeefcafebabe0123456789abcdef";
+    const channelsWorld = defineWorld({
+      homeNodeId: "home",
+      nodes: [node("home"), node("alice")],
+      contacts: [contact("alice", "alice")],
+      channels: [
+        channel(0, "general"),
+        channel(1, "elmer-admin", { kind: "private", secret: knownSecret }),
+      ],
+    });
+    harness = await makeSimServer({ world: channelsWorld });
+    const mcp = new MeshcoreMcpClient(harness.clientTransport);
+    await mcp.connect();
+    client = mcp;
+
+    const { executor } = createTools({
+      mcp,
+      eventLog: new EventLog(harness.clock),
+      recordOutcome: () => {},
+    });
+
+    const slots = await mcp.getChannels();
+    expect(slots.length).toBe(2);
+
+    const ctx: import("../../src/agent/session.js").TurnContext = {
+      kind: "autonomous",
+    };
+    const result = await executor("get_channels", {}, ctx);
+    expect(result.content).not.toMatch(/^error:/);
+    expect(result.content).toContain("index=0");
+    expect(result.content).toContain('"general"');
+    expect(result.content).toContain("index=1");
+    expect(result.content).toContain('"elmer-admin"');
+    // Secret-leak guard: the known private secret must not appear, in
+    // any form, on the agent's tool result.
+    expect(result.content).not.toContain(knownSecret);
+    // And for every slot the sim reports a non-empty secret on, that
+    // secret must not appear either.
+    for (const slot of slots) {
+      if (slot.secret.length > 0) {
+        expect(result.content).not.toContain(slot.secret);
+      }
+    }
   });
 
   it("send_mesh_message rejects text over the configured messageMaxChars cap", async () => {

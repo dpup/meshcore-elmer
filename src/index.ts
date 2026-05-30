@@ -588,7 +588,14 @@ export async function main(): Promise<BootHandles> {
     model: config.model,
     agentId: config.agentId ?? state.agentId,
     tools,
-    system: buildSystemPrompt({ messageMaxChars: config.messageMaxChars }),
+    system: buildSystemPrompt({
+      messageMaxChars: config.messageMaxChars,
+      homeNodeName,
+      adminChannel:
+        adminChannelIdx === undefined
+          ? undefined
+          : { name: config.adminChannel, index: adminChannelIdx },
+    }),
   });
   state = persistIfChanged(config.stateFile, state, { ...state, agentId });
 
