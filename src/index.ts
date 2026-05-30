@@ -307,10 +307,49 @@ export async function main(): Promise<BootHandles> {
     adminChannelIdx = resolveAdminChannelIdx(config.adminChannel, channels);
     if (adminChannelIdx === undefined) {
       logInfo(
-        `admin channel "${config.adminChannel}" not found in meshcore://channels — ` +
-          `operator authority will NEVER be granted (fail-closed). ` +
-          `Read-only and autonomous-permitted turns continue.`,
+        `admin channel "${config.adminChannel}" not found in meshcore://channels`,
       );
+      // Auto-create when configured. Only applies to a *name* — a `"#<index>"`
+      // literal refers to an existing slot, so we never "create by index".
+      const isNameRef = !config.adminChannel.startsWith("#");
+      if (config.autoCreateAdminChannel && isNameRef) {
+        try {
+          const created = await mcp.setChannel({
+            name: config.adminChannel,
+            secret: config.adminChannelSecret,
+          });
+          adminChannelIdx = created.index;
+          logInfo(
+            `admin channel "${created.name}" created at channelIdx=${created.index}`,
+          );
+          // One-off banner line — high-signal, easy to grep, the only place
+          // the key ever shows up in the log. Operator copies this into
+          // their phone/companion device to actually join the channel.
+          if (config.adminChannelSecret === undefined) {
+            process.stderr.write(
+              `meshcore-elmer-admin-channel-secret: name="${created.name}" channelIdx=${created.index} secret=${created.secret}\n`,
+            );
+            logInfo(
+              `*** copy the secret above into your companion device(s) to join "${created.name}" ***`,
+            );
+          } else {
+            logInfo(
+              `admin channel secret was supplied via ELMER_ADMIN_CHANNEL_SECRET (not re-logged)`,
+            );
+          }
+        } catch (err) {
+          logError(
+            `failed to auto-create admin channel "${config.adminChannel}" — ` +
+              `operator authority will NEVER be granted (fail-closed)`,
+            err,
+          );
+        }
+      } else {
+        logInfo(
+          `operator authority will NEVER be granted (fail-closed). ` +
+            `Read-only and autonomous-permitted turns continue.`,
+        );
+      }
     } else {
       logInfo(
         `admin channel "${config.adminChannel}" resolved to channelIdx=${adminChannelIdx}`,

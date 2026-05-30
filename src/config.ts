@@ -73,10 +73,41 @@ export interface ElmerConfig {
 
   /**
    * The sole channel admin commands are honored from (PRD §8). Named here (by
-   * channel name, or `"#<index>"`); resolved to a numeric `channelIdx` at startup
-   * via `meshcore://channels` (M8). Fails closed if unresolved.
+   * channel name, or `"#<index>"`); resolved to a numeric `channelIdx` at
+   * startup via `meshcore://channels` (M8). Default `"elmer-admin"`.
+   *
+   * Fail-closed if unresolved AND {@link autoCreateAdminChannel} is `false`.
+   * When auto-create is on, the entrypoint asks `meshcore-mcp.set_channel` to
+   * provision the slot — see {@link adminChannelSecret} for the secret-supply
+   * vs. mint-and-log paths.
    */
   adminChannel: string;
+
+  /**
+   * When `true` (default in `.env.local`, off in prod), the bridge asks the
+   * home radio to create the configured {@link adminChannel} on startup if
+   * the slot is missing — using {@link adminChannelSecret} if supplied,
+   * otherwise minting a random 16-byte key the radio returns. The radio's
+   * NVS persists the slot across bridge restarts.
+   *
+   * The agent itself never auto-creates channels — only the operator-
+   * configured admin channel, only at startup, only if missing.
+   */
+  autoCreateAdminChannel: boolean;
+
+  /**
+   * Optional 32-hex-char (16-byte) admin-channel secret. When supplied AND
+   * the bridge has to auto-create the slot, this is the key the radio
+   * persists — so the operator can pre-decide the secret, share it with
+   * operators out-of-band, then bring the bridge up and have everything
+   * align without copying back from the bridge log. When the slot already
+   * exists this value is ignored (the device's existing key wins).
+   *
+   * If absent AND auto-create fires, `meshcore-mcp` mints a random key and
+   * the bridge logs it loudly on a one-off banner line for the operator
+   * to copy into their companion device.
+   */
+  adminChannelSecret?: string;
 
   /**
    * The static admin-node allowlist and per-node tier→authority policy (PRD
@@ -293,6 +324,12 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   after a fresh-bootstrap run mints at least one new resource. Off by
  *   default for production safety. See `cleanupOrphans` in
  *   `src/agent/bootstrap.ts`.
+ * - `ELMER_AUTO_CREATE_ADMIN_CHANNEL` — when `"true"` (default in
+ *   `.env.local`, off in prod), the bridge creates the admin channel on
+ *   the home radio at startup if the slot is missing.
+ * - `ELMER_ADMIN_CHANNEL_SECRET` — 32-hex-character (16-byte) secret used
+ *   when auto-creating the admin channel. Lets you pre-share the key
+ *   out-of-band; ignored if the channel already exists.
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -314,14 +351,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     );
   }
 
-  const adminChannel = readVar(env, "ELMER_ADMIN_CHANNEL");
-  if (adminChannel === undefined) {
+  const adminChannel = readVar(env, "ELMER_ADMIN_CHANNEL") ?? "elmer-admin";
+  const adminChannelSecret = readVar(env, "ELMER_ADMIN_CHANNEL_SECRET");
+  if (adminChannelSecret !== undefined && !/^[0-9a-f]{32}$/i.test(adminChannelSecret)) {
     throw new ConfigError(
-      "ELMER_ADMIN_CHANNEL is required — the name (or \"#<index>\") of the sole " +
-        "channel admin commands are honored from (PRD §8). Resolved to a numeric " +
-        "channelIdx at startup.",
+      "ELMER_ADMIN_CHANNEL_SECRET must be exactly 32 hex characters (a 16-byte key); " +
+        "MeshCore channel secrets are 16 bytes.",
     );
   }
+  const autoCreateAdminChannel = parseBoolean(
+    readVar(env, "ELMER_AUTO_CREATE_ADMIN_CHANNEL"),
+  );
 
   const args = parseMcpArgs(readVar(env, "ELMER_MCP_ARGS"));
   const mcpEnv = parseMcpEnv(readVar(env, "ELMER_MCP_ENV"));
@@ -339,6 +379,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     model,
     mcp: { command, args, env: mcpEnv },
     adminChannel,
+    autoCreateAdminChannel,
+    adminChannelSecret,
     adminPolicy,
     supervisor: { intervalMs: supervisorIntervalMs },
     stateFile: readVar(env, "ELMER_STATE_FILE") ?? DEFAULT_STATE_FILE,

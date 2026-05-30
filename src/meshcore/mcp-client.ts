@@ -289,6 +289,37 @@ export class MeshcoreMcpClient {
   }
 
   /**
+   * `set_channel` — add or overwrite a channel slot on the home radio. The
+   * bridge uses this for two paths:
+   *
+   * - **Admin-channel auto-create at startup.** When the configured admin
+   *   channel name isn't already on the device, the entrypoint calls this
+   *   with the operator-supplied secret (`ELMER_ADMIN_CHANNEL_SECRET`); if
+   *   no secret is configured, `meshcore-mcp` mints a random 16-byte one
+   *   and returns it for the bridge to log loudly.
+   * - **Trusted-operator `join_channel` tool** (see the trusted-operators
+   *   spec in `docs/plans/`). A trusted DM brings a private channel's
+   *   secret on the wire; the bridge forwards it here.
+   *
+   * `secret` must be 32 hex characters (16 bytes) when supplied; omit to
+   * have `meshcore-mcp` generate one. `index` picks a specific slot; omit
+   * to take the next free one.
+   */
+  async setChannel(opts: {
+    name: string;
+    secret?: string;
+    index?: number;
+  }): Promise<{ index: number; name: string; secret: string }> {
+    const args: Record<string, unknown> = { name: opts.name };
+    if (opts.secret !== undefined) args.secret = opts.secret;
+    if (opts.index !== undefined) args.index = opts.index;
+    return this.callStructured<{ index: number; name: string; secret: string }>(
+      "set_channel",
+      args,
+    );
+  }
+
+  /**
    * Read `meshcore://channels` — the connected node's configured channel
    * slots (PRD §8.7). Used **once at startup** by the bridge (M8) to resolve
    * the configured `adminChannel` name (or `"#<index>"`) to the numeric

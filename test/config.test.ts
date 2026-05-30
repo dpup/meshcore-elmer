@@ -61,10 +61,40 @@ describe("loadConfig", () => {
       );
     });
 
-    it("rejects a missing ELMER_ADMIN_CHANNEL", () => {
-      expect(() => loadConfig(without("ELMER_ADMIN_CHANNEL"))).toThrow(
-        /ELMER_ADMIN_CHANNEL/,
+    it("defaults ELMER_ADMIN_CHANNEL to 'elmer-admin' when absent", () => {
+      const cfg = loadConfig(without("ELMER_ADMIN_CHANNEL"));
+      expect(cfg.adminChannel).toBe("elmer-admin");
+    });
+
+    it("rejects a malformed ELMER_ADMIN_CHANNEL_SECRET (not 32 hex chars)", () => {
+      expect(() =>
+        loadConfig({ ...baseEnv, ELMER_ADMIN_CHANNEL_SECRET: "not-hex" }),
+      ).toThrow(/ELMER_ADMIN_CHANNEL_SECRET/);
+      expect(() =>
+        loadConfig({ ...baseEnv, ELMER_ADMIN_CHANNEL_SECRET: "abcdef" }),
+      ).toThrow(/ELMER_ADMIN_CHANNEL_SECRET/);
+    });
+
+    it("accepts a 32-hex-char ELMER_ADMIN_CHANNEL_SECRET", () => {
+      const cfg = loadConfig({
+        ...baseEnv,
+        ELMER_ADMIN_CHANNEL_SECRET: "0123456789abcdef0123456789ABCDEF",
+      });
+      expect(cfg.adminChannelSecret).toBe(
+        "0123456789abcdef0123456789ABCDEF",
       );
+    });
+
+    it("ELMER_AUTO_CREATE_ADMIN_CHANNEL parses as boolean (off by default)", () => {
+      expect(loadConfig(baseEnv).autoCreateAdminChannel).toBe(false);
+      expect(
+        loadConfig({ ...baseEnv, ELMER_AUTO_CREATE_ADMIN_CHANNEL: "true" })
+          .autoCreateAdminChannel,
+      ).toBe(true);
+      expect(
+        loadConfig({ ...baseEnv, ELMER_AUTO_CREATE_ADMIN_CHANNEL: "yes" })
+          .autoCreateAdminChannel,
+      ).toBe(true);
     });
 
     it("treats a whitespace-only required var as absent", () => {
