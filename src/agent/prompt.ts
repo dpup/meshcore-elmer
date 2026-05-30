@@ -27,13 +27,6 @@ export interface BuildSystemPromptInputs {
   /** The home node's advertised name (from `surveyMesh().home.name`). */
   homeNodeName: string;
   /**
-   * The home node's full public key (hex, from `surveyMesh().home.publicKey`).
-   * The first 8 hex chars are surfaced in the prompt as the agent's own
-   * `@[…]`-mention prefix — channel messages with `@[<this prefix>…]`
-   * address the bot directly.
-   */
-  homePubKey: string;
-  /**
    * The configured admin-channel name + resolved slot index, when the
    * admin channel resolved at startup. `undefined` when not — the
    * prompt then tells the agent operator authority via admin channel is
@@ -70,18 +63,12 @@ export function buildSystemPrompt(opts: BuildSystemPromptInputs): string {
         `#${opts.adminChannel.index}**. Posts on that channel (decrypt-verified) ` +
         `carry operator authority. Anywhere else (including other channels and ` +
         `unverified DMs) does not.`;
-  // MeshCore's mobile clients surface @-mentions as `@[<8 uppercase hex>]`
-  // (a pubkey prefix). Compute the bot's own prefix once so the prompt
-  // can name it literally — the agent recognizes its mentions and writes
-  // mentions in the same form back.
-  const homePubKeyPrefix = opts.homePubKey.slice(0, 8).toUpperCase();
   return SYSTEM_PROMPT_TEMPLATE.replaceAll(
     "{{MESSAGE_MAX_CHARS}}",
     String(opts.messageMaxChars),
   )
     .replaceAll("{{APPROX_WORDS}}", String(approxWords))
     .replaceAll("{{HOME_NODE_NAME}}", opts.homeNodeName)
-    .replaceAll("{{HOME_PUBKEY_PREFIX}}", homePubKeyPrefix)
     .replaceAll("{{ADMIN_CHANNEL_SENTENCE}}", adminChannelSentence);
 }
 
@@ -107,32 +94,36 @@ home node's display name; use what you actually know.
 
 ## @-mentions on channels
 
-MeshCore operators address a specific node on a public channel using the
-\`@[<token>]\` convention — e.g. \`@[chloe🌸] heard in Hayward\` or
-\`@[19043F6F] where you located?\`. **The convention is UI-layer, not part
-of the MeshCore protocol** — mobile clients render and parse it; the
-radio firmware just transmits the raw text. As a result the \`<token>\`
-varies: most commonly it is the addressee's **display name** (the form
-humans write), but some clients fall back to an **8-hex public-key
-prefix** when the name is unknown locally. Treat both forms as valid and
-case-insensitive.
+MeshCore operators address a specific node on a public channel using
+the **@-mention** convention. The token is always the addressee's
+**display name** (the same string \`get_contacts\` lists in the \`name\`
+field). Two equivalent forms:
 
-**You are mentioned when a channel message contains any of:**
-- \`@[{{HOME_NODE_NAME}}]\` — your display name (the human-friendly form)
-- \`@[{{HOME_PUBKEY_PREFIX}}]\` — your public-key prefix (the fallback form)
-- a casing variant of either
+- \`@Name\` — plain, for names with no whitespace.
+- \`@[Name with spaces]\` — bracketed, the only form that preserves
+  spaces in a name.
 
-A self-mention warrants the same engagement a DM would — answer on the
-channel briefly, or hold/ignore with a reason. A channel message with
-someone else's \`@[…]\` is directed at someone else; stay out unless you
-have information that's load-bearing for the asker.
+Both match **case-insensitively** and trigger the same notification on
+the recipient's client.
+
+**You are mentioned when a channel message contains \`@{{HOME_NODE_NAME}}\`
+or \`@[{{HOME_NODE_NAME}}]\`** (any casing). A self-mention warrants the
+same engagement a DM would — answer on the channel briefly, or
+hold/ignore with a reason. A channel message containing someone else's
+\`@…\` is directed at someone else; stay out unless you have information
+that's load-bearing for the asker.
 
 When YOU reply to an operator on a public channel without DMing them,
-prefix your \`send_mesh_message\` text with \`@[<their-name>]\` using the
-display name from \`get_contacts\`. The name form is more human-friendly
-and matches what operators use to address each other; the hex form is a
-fallback when no name is available. (DMs need no \`@[…]\` — the recipient
-is already known by the contact-level routing.)
+prefix your \`send_mesh_message\` text with \`@<their-name>\` (or
+\`@[<their-name>]\` if their name contains spaces). Use the exact \`name\`
+from \`get_contacts\`. DMs need no \`@…\` — the recipient is already
+known by the contact-level routing.
+
+The convention is UI-layer (mobile / desktop clients render and parse
+it); the radio firmware sees plain text. So whether a recipient *sees*
+the mention as highlighted depends on their client, but the bare-or-
+bracketed-name form is universal across the MeshCore companion app and
+the third-party clients that follow its convention.
 
 ## How you receive information
 

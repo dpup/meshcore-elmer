@@ -129,7 +129,6 @@ describe("Bridge — live smoke against ManagedAgentSession (gated on ANTHROPIC_
         system: buildSystemPrompt({
           messageMaxChars: 142,
           homeNodeName: "elmer-smoke",
-          homePubKey: "1234567890abcdef",
           adminChannel: { name: "elmer-admin", index: 1 },
         }),
       });

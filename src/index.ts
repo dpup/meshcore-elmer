@@ -593,9 +593,7 @@ export async function main(): Promise<BootHandles> {
   // node is an implicit, always-present entry"). A separate `surveyMesh()`
   // keeps M5's bridge home-pubkey discovery unchanged.
   logInfo("reading home node identity for M8 admin gating");
-  const homeSurvey = await mcp.surveyMesh().then((s) => s.home);
-  const homeNodeName = homeSurvey.name;
-  const homePubKey = homeSurvey.publicKey;
+  const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
 
   // M8: durable audit sink — one JSON line per record to **stderr** (stdout
   // is owned by the MCP subprocess). PRD §8.7: "Every admin tool invocation
@@ -768,7 +766,6 @@ export async function main(): Promise<BootHandles> {
     system: buildSystemPrompt({
       messageMaxChars: config.messageMaxChars,
       homeNodeName,
-      homePubKey,
       adminChannel:
         adminChannelIdx === undefined
           ? undefined
