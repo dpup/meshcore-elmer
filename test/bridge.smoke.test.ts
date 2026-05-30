@@ -53,8 +53,15 @@ import type { TurnOutcome } from "../src/agent/session.js";
 import { makeSimServer } from "./helpers/sim-server.js";
 import type { SimServer } from "./helpers/sim-server.js";
 
-/** The gate: don't run without an API key. */
-const hasApiKey = process.env["ANTHROPIC_API_KEY"] !== undefined;
+/**
+ * The gate: don't run without a *real* API key. A real Anthropic key starts
+ * with `sk-`; sandboxed/proxied environments often inject a non-key
+ * placeholder under the same env var (e.g. `moat-proxy-injected`) — and the
+ * live API rejects those at the wire, so we'd false-fail the suite. Gating on
+ * the `sk-` prefix skips cleanly in those environments and runs only when an
+ * operator has wired a real key.
+ */
+const hasApiKey = (process.env["ANTHROPIC_API_KEY"] ?? "").startsWith("sk-");
 
 function world() {
   return defineWorld({

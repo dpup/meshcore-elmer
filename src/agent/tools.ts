@@ -170,7 +170,6 @@ const GET_NODE_STATUS_DEF: CustomToolDef = {
   input_schema: {
     type: "object",
     properties: {},
-    additionalProperties: false,
   },
 };
 
@@ -184,7 +183,6 @@ const GET_CONTACTS_DEF: CustomToolDef = {
   input_schema: {
     type: "object",
     properties: {},
-    additionalProperties: false,
   },
 };
 
@@ -205,7 +203,6 @@ const GET_RECENT_ACTIVITY_DEF: CustomToolDef = {
           "Optional cutoff: a relative duration like \"30m\" / \"2h\", or an ISO 8601 timestamp.",
       },
     },
-    additionalProperties: false,
   },
 };
 
@@ -226,7 +223,6 @@ const GET_TELEMETRY_DEF: CustomToolDef = {
       },
     },
     required: ["contact"],
-    additionalProperties: false,
   },
 };
 
@@ -255,7 +251,6 @@ const SEND_MESH_MESSAGE_DEF: CustomToolDef = {
       },
     },
     required: ["target", "text"],
-    additionalProperties: false,
   },
 };
 
@@ -285,7 +280,6 @@ const ADMIN_COMMAND_DEF: CustomToolDef = {
       params: {
         type: "object",
         description: "Per-command params; see the device layer's command catalogue.",
-        additionalProperties: true,
       },
       dryRun: {
         type: "boolean",
@@ -293,7 +287,6 @@ const ADMIN_COMMAND_DEF: CustomToolDef = {
       },
     },
     required: ["target_node", "command"],
-    additionalProperties: false,
   },
 };
 
@@ -318,7 +311,6 @@ const REPORT_OUTCOME_DEF: CustomToolDef = {
       },
     },
     required: ["decision", "reason"],
-    additionalProperties: false,
   },
 };
 

@@ -122,7 +122,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
         type: "custom",
         name: "get_node_status",
         description: "diagnostic snapshot of the home node",
-        input_schema: { type: "object", properties: {}, additionalProperties: false },
+        input_schema: { type: "object", properties: {} },
       },
     ];
 

@@ -50,8 +50,15 @@ import type {
   TurnContext,
 } from "../../src/agent/session.js";
 
-/** The gate: don't run without an API key. */
-const hasApiKey = process.env["ANTHROPIC_API_KEY"] !== undefined;
+/**
+ * The gate: don't run without a *real* API key. A real Anthropic key starts
+ * with `sk-`; sandboxed/proxied environments often inject a non-key
+ * placeholder under the same env var (e.g. `moat-proxy-injected`) — and the
+ * live API rejects those at the wire, so we'd false-fail the suite. Gating on
+ * the `sk-` prefix skips cleanly in those environments and runs only when an
+ * operator has wired a real key.
+ */
+const hasApiKey = (process.env["ANTHROPIC_API_KEY"] ?? "").startsWith("sk-");
 
 /** The single registered tool — `report_outcome` lets the session terminate. */
 const reportOutcomeTool: CustomToolDef = {
@@ -66,7 +73,6 @@ const reportOutcomeTool: CustomToolDef = {
       reason: { type: "string" },
     },
     required: ["decision", "reason"],
-    additionalProperties: false,
   },
 };
 

@@ -102,6 +102,15 @@ export interface SessionEventsSendParams {
  */
 export interface SessionToolRunnerOpts {
   tools: RunnableToolEntry[];
+  /**
+   * Per `SessionToolRunner` docs: after `stop_reason === "end_turn"` the
+   * runner waits `maxIdleMs` of further idle before the async-iterable
+   * resolves. Default in the SDK is 60_000 — far longer than a bridge turn
+   * needs. The bridge runs **one** `user.message` per `runTurn` and exits as
+   * soon as the agent ends the turn, so we pass `0` to disable the wait
+   * (see `runTurn` below).
+   */
+  maxIdleMs?: number;
 }
 
 /**
@@ -177,7 +186,6 @@ const REPORT_OUTCOME_SHIM_SCHEMA: { type: "object"; [k: string]: unknown } = {
     reason: { type: "string" },
   },
   required: ["decision", "reason"],
-  additionalProperties: false,
 };
 
 /**
@@ -266,8 +274,16 @@ export class ManagedAgentSession implements AgentSession {
     // 4. Drive the runner. Capturing report_outcome out-of-band from the
     //    yielded calls is the belt-and-braces: even if the registered
     //    executor swallowed the outcome, this still surfaces it.
+    // After `end_turn`, the SDK runner waits `maxIdleMs` of further idle
+    // before its async-iterable resolves — so the test/turn finishes cleanly
+    // rather than burning the SDK's 60s default. The bridge's runTurn is
+    // one-shot (one user.message per call); 500 ms is a generous buffer that
+    // absorbs any straggler event without adding noticeable latency. Note:
+    // `maxIdleMs <= 0` *disables* the idle-exit (runner waits forever) — see
+    // `_SessionToolRunner_armIdleTimer` in the SDK source.
     const runner = this.client.beta.sessions.events.toolRunner(this.sessionId, {
       tools: runnerTools,
+      maxIdleMs: 500,
     });
     for await (const call of runner) {
       if (
