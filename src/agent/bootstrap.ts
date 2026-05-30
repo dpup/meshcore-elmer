@@ -155,10 +155,9 @@ function warnOnToolDrift(
     `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build.\n` +
       `  missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}\n` +
       `  extra on agent:   ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}\n` +
-      `  To mint a fresh agent (old session's network memory will be lost), run BOTH:\n` +
-      `    unset ELMER_AGENT_ID\n` +
-      `    rm .elmer-state.json\n` +
-      `  then restart. Clearing only one leaves the stale agentId on the next start.\n`,
+      `  To mint a fresh agent (old session's network memory will be lost):\n` +
+      `    bun run dev:fresh\n` +
+      `  (or manually: unset ELMER_AGENT_ID && rm .elmer-state.json && bun run dev)\n`,
   );
 }
 
