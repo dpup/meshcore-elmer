@@ -105,6 +105,19 @@ export interface ElmerConfig {
    * are absent and the path it writes minted ids back to.
    */
   stateFile: string;
+
+  /**
+   * When `true`, after a fresh bootstrap that minted at least one new
+   * Managed Agents resource, archive any orphaned elmer-named agents /
+   * environments / sessions (PRD §10 — "one long-lived session"; previous
+   * runs' resources accumulate otherwise). Off by default for production
+   * safety; defaulted on in the `.env.local` template for dev.
+   *
+   * Production deploys inject `ELMER_*_ID` from SSM/Secrets so the
+   * bootstrap path always retrieves (never mints) and the cleanup never
+   * triggers regardless of this flag.
+   */
+  cleanupOrphans: boolean;
 }
 
 /**
@@ -275,6 +288,11 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   `src/state.ts`); default `.elmer-state.json` in the working directory.
  *   The env-var bootstrap ids above still win; this is the fallback path the
  *   bridge reads when they're absent and writes minted ids back to.
+ * - `ELMER_CLEANUP_ORPHANS` — when `"true"` (or `"1"`/`"yes"`/`"on"`),
+ *   archive every orphaned elmer-named agent / environment / session
+ *   after a fresh-bootstrap run mints at least one new resource. Off by
+ *   default for production safety. See `cleanupOrphans` in
+ *   `src/agent/bootstrap.ts`.
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -324,5 +342,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     adminPolicy,
     supervisor: { intervalMs: supervisorIntervalMs },
     stateFile: readVar(env, "ELMER_STATE_FILE") ?? DEFAULT_STATE_FILE,
+    cleanupOrphans: parseBoolean(readVar(env, "ELMER_CLEANUP_ORPHANS")),
   };
+}
+
+/**
+ * Parse a boolean-ish env var. Accepts `"true"`/`"1"`/`"yes"`/`"on"`
+ * (case-insensitive) as `true`; everything else (including absent) is
+ * `false` — production-safe default.
+ */
+function parseBoolean(raw: string | undefined): boolean {
+  if (raw === undefined) return false;
+  const v = raw.trim().toLowerCase();
+  return v === "true" || v === "1" || v === "yes" || v === "on";
 }

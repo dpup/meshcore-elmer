@@ -43,6 +43,7 @@ import { SystemClock } from "@dpup/meshcore-mcp";
 import type { Clock, TrafficEvent } from "@dpup/meshcore-mcp";
 
 import {
+  cleanupOrphans,
   ensureAgent,
   ensureEnvironment,
   ensureSession,
@@ -387,6 +388,9 @@ export async function main(): Promise<BootHandles> {
   // (see `readState`'s docstring); `rm <stateFile>` is the explicit reset.
   logInfo(`reading bridge state file (${config.stateFile})`);
   let state: BridgeState = readState(config.stateFile);
+  // Snapshot the pre-bootstrap state so we can tell post-mint whether
+  // anything was newly created (and trigger orphan cleanup accordingly).
+  const startState: BridgeState = { ...state };
 
   logInfo("bootstrapping Managed Agents agent + environment + session");
   const anthropic = new Anthropic({ apiKey: config.anthropicApiKey });
@@ -410,6 +414,31 @@ export async function main(): Promise<BootHandles> {
     sessionId: config.sessionId ?? state.sessionId,
   });
   state = persistIfChanged(config.stateFile, state, { ...state, sessionId });
+
+  // Dev-side cleanup: if any of the three resources was just minted (i.e.,
+  // the operator started fresh by removing the state file / env vars) and
+  // ELMER_CLEANUP_ORPHANS is on, archive every elmer-named agent /
+  // environment / session left over from prior runs. Production deploys
+  // inject all three ids from SSM/Secrets so `minted` is false there and
+  // cleanup never runs regardless of the flag.
+  // "Minted" iff the resulting id doesn't match the pre-bootstrap id we
+  // would have supplied (env var first, state file second). Either source
+  // would be a retrieve, not a mint.
+  const minted =
+    (config.agentId ?? startState.agentId) !== agentId ||
+    (config.environmentId ?? startState.environmentId) !== environmentId ||
+    (config.sessionId ?? startState.sessionId) !== sessionId;
+  if (config.cleanupOrphans && minted) {
+    logInfo("cleaning up orphaned Managed Agents resources");
+    const counts = await cleanupOrphans(
+      anthropic,
+      { agentId, environmentId, sessionId },
+      (err) => logError("cleanup failed for one resource", err),
+    );
+    logInfo(
+      `cleanup archived ${counts.agents} agent(s), ${counts.environments} environment(s), ${counts.sessions} session(s)`,
+    );
+  }
 
   const session = new ManagedAgentSession({
     client: anthropic,

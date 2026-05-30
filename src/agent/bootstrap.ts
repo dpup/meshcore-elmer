@@ -168,3 +168,112 @@ export async function ensureSession(
   );
   return created.id;
 }
+
+/** Counts returned by {@link cleanupOrphans} — useful for the operator log line. */
+export interface OrphanCleanupCounts {
+  agents: number;
+  environments: number;
+  sessions: number;
+}
+
+/**
+ * Archive every orphaned Managed Agents resource the bridge previously
+ * minted but no longer references. Defined as a no-op when no orphans are
+ * found, so the caller can invoke it unconditionally on every fresh mint.
+ *
+ * ### When to call this
+ *
+ * Only after a fresh bootstrap (i.e., {@link ensureAgent} /
+ * {@link ensureEnvironment} / {@link ensureSession} minted at least one new
+ * resource, rather than retrieving every id from env vars or the state
+ * file). The production deploy injects env vars from SSM/Secrets so
+ * nothing is ever minted there — cleanup never runs and a stable
+ * long-running bridge can't accidentally archive its own resources.
+ *
+ * ### Filter
+ *
+ * - **Agents** with `name === "meshcore-elmer"` and `archived_at === null`,
+ *   excluding `keep.agentId`. These are the previous bridge instances.
+ * - **Sessions** whose `agent.id` is in that elmer-agent set and that
+ *   aren't archived and aren't `keep.sessionId`. We filter sessions by their
+ *   embedded agent reference (sessions have no name field) so unrelated
+ *   sessions on other agents are untouched.
+ * - **Environments** with `name === "meshcore-elmer-env"` and
+ *   `archived_at === null`, excluding `keep.environmentId`.
+ *
+ * Sessions are archived **before** agents so an agent's children don't
+ * outlive their parent in a half-cleaned state.
+ *
+ * Errors archiving individual resources are routed through `onError` and
+ * swallowed — partial cleanup is better than a crashed bootstrap.
+ */
+export async function cleanupOrphans(
+  client: Anthropic,
+  keep: { agentId: string; environmentId: string; sessionId: string },
+  onError?: (err: unknown) => void,
+): Promise<OrphanCleanupCounts> {
+  const counts: OrphanCleanupCounts = { agents: 0, environments: 0, sessions: 0 };
+
+  // Step 1: collect every live elmer agent id (by name).
+  const elmerAgentIds = new Set<string>();
+  try {
+    for await (const a of client.beta.agents.list({})) {
+      if (a.name === AGENT_NAME && a.archived_at === null) {
+        elmerAgentIds.add(a.id);
+      }
+    }
+  } catch (err) {
+    if (onError !== undefined) onError(err);
+    // Without the agent list we can't safely cleanup sessions; bail out.
+    return counts;
+  }
+
+  // Step 2: archive sessions tied to any elmer agent except the keeper —
+  // before archiving the agents themselves, so we don't leave dangling
+  // sessions on archived parents.
+  try {
+    for await (const s of client.beta.sessions.list({})) {
+      if (s.archived_at !== null) continue;
+      if (s.id === keep.sessionId) continue;
+      if (!elmerAgentIds.has(s.agent.id)) continue;
+      try {
+        await client.beta.sessions.archive(s.id);
+        counts.sessions += 1;
+      } catch (err) {
+        if (onError !== undefined) onError(err);
+      }
+    }
+  } catch (err) {
+    if (onError !== undefined) onError(err);
+  }
+
+  // Step 3: archive every elmer agent that isn't the keeper.
+  for (const id of elmerAgentIds) {
+    if (id === keep.agentId) continue;
+    try {
+      await client.beta.agents.archive(id);
+      counts.agents += 1;
+    } catch (err) {
+      if (onError !== undefined) onError(err);
+    }
+  }
+
+  // Step 4: archive every elmer environment that isn't the keeper.
+  try {
+    for await (const e of client.beta.environments.list({})) {
+      if (e.name !== ENVIRONMENT_NAME) continue;
+      if (e.archived_at !== null) continue;
+      if (e.id === keep.environmentId) continue;
+      try {
+        await client.beta.environments.archive(e.id);
+        counts.environments += 1;
+      } catch (err) {
+        if (onError !== undefined) onError(err);
+      }
+    }
+  } catch (err) {
+    if (onError !== undefined) onError(err);
+  }
+
+  return counts;
+}
