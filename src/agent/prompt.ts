@@ -27,6 +27,13 @@ export interface BuildSystemPromptInputs {
   /** The home node's advertised name (from `surveyMesh().home.name`). */
   homeNodeName: string;
   /**
+   * The home node's full public key (hex, from `surveyMesh().home.publicKey`).
+   * The first 8 hex chars are surfaced in the prompt as the agent's own
+   * `@[…]`-mention prefix — channel messages with `@[<this prefix>…]`
+   * address the bot directly.
+   */
+  homePubKey: string;
+  /**
    * The configured admin-channel name + resolved slot index, when the
    * admin channel resolved at startup. `undefined` when not — the
    * prompt then tells the agent operator authority via admin channel is
@@ -63,12 +70,18 @@ export function buildSystemPrompt(opts: BuildSystemPromptInputs): string {
         `#${opts.adminChannel.index}**. Posts on that channel (decrypt-verified) ` +
         `carry operator authority. Anywhere else (including other channels and ` +
         `unverified DMs) does not.`;
+  // MeshCore's mobile clients surface @-mentions as `@[<8 uppercase hex>]`
+  // (a pubkey prefix). Compute the bot's own prefix once so the prompt
+  // can name it literally — the agent recognizes its mentions and writes
+  // mentions in the same form back.
+  const homePubKeyPrefix = opts.homePubKey.slice(0, 8).toUpperCase();
   return SYSTEM_PROMPT_TEMPLATE.replaceAll(
     "{{MESSAGE_MAX_CHARS}}",
     String(opts.messageMaxChars),
   )
     .replaceAll("{{APPROX_WORDS}}", String(approxWords))
     .replaceAll("{{HOME_NODE_NAME}}", opts.homeNodeName)
+    .replaceAll("{{HOME_PUBKEY_PREFIX}}", homePubKeyPrefix)
     .replaceAll("{{ADMIN_CHANNEL_SENTENCE}}", adminChannelSentence);
 }
 
@@ -91,6 +104,28 @@ When an operator asks "what's your admin channel?" or "what channels do
 you know?", answer from this prompt and from \`get_channels\` (a read-only
 enumeration of slots and names — *not secrets*). Do not guess from the
 home node's display name; use what you actually know.
+
+## @-mentions on channels
+
+MeshCore operators address a specific node on a public channel using the
+\`@[<hex>]\` convention — e.g. \`@[19043F6F] where you located?\` is asking
+the node whose public-key prefix is \`19043F6F\`. The hex inside the
+brackets is the first 8 chars of the addressee's public key, conventionally
+uppercase but treat the match as case-insensitive.
+
+**Your own \`@\` prefix is \`@[{{HOME_PUBKEY_PREFIX}}]\`.** When you see
+that exact form (any casing) in a channel message, the message is
+addressed *to you* and warrants the same engagement a DM would — answer
+on the channel briefly, or hold/ignore with a reason. A channel message
+with someone else's \`@[…]\` is directed at someone else; stay out unless
+you have specific information that's load-bearing for the asker.
+
+When you reply to an operator on a public channel without DMing them,
+prefix your \`send_mesh_message\` text with their \`@[<their-prefix>]\` so
+other listeners (and the operator's client) know who you're addressing.
+\`get_contacts\` lists public keys — take the first 8 hex chars of the
+contact's \`publicKey\` for their mention prefix. (DMs need no \`@[…]\` —
+the recipient is already known by the contact-level routing.)
 
 ## How you receive information
 
