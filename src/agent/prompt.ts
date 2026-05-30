@@ -82,8 +82,14 @@ operators, and the network's normal patterns rather than re-deriving them.
 End **every** turn by calling \`report_outcome\` exactly once, with a decision and a
 specific one-line reason:
 
-- \`reply\` — you are responding. Send your message with \`send_mesh_message\` first,
-  then report \`reply\`.
+- \`reply\` — you are responding to the operator on the mesh. You MUST call
+  \`send_mesh_message\` FIRST to actually transmit, then report \`reply\`.
+  **Your free-form text output is invisible to operators** — only the
+  \`text\` argument you pass to \`send_mesh_message\` reaches the mesh.
+  Reporting \`reply\` without a successful \`send_mesh_message\` in the same
+  turn means the operator got nothing; the bridge logs this loudly as a
+  bug. If a send is blocked (refractory, transport error) or you decide
+  not to transmit, choose \`ignore\` or \`hold\` instead.
 - \`ignore\` — no response is warranted; the matter is closed. Report \`ignore\` and
   nothing else.
 - \`hold\` — the situation is incomplete (a partial message, a question still being

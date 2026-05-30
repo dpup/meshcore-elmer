@@ -359,11 +359,33 @@ export async function main(): Promise<BootHandles> {
   // between createTools and attach are buffered and replayed on attach.
   const recorder = Bridge.createRecorder();
 
+  // Per-turn ephemeral state: did the agent successfully transmit on the
+  // mesh during this turn? Reset on each turn fire (below) and set
+  // whenever `send_mesh_message` returns a non-error result. Checked when
+  // the agent reports its outcome — `decision: "reply"` without a
+  // successful send is a prompt-following bug (the agent treated its
+  // free-form text output as if it were the reply; that text only lands
+  // in the Managed Agents API event stream, not on the mesh). Log it
+  // loud so the regression is visible to operators in real time.
+  let turnHadSuccessfulSend = false;
+
   // Observability: one stderr line per outcome (`reply`/`ignore`/`hold` +
   // the agent's reason). This is the most useful single signal when
   // debugging "why didn't the bot reply?" — it surfaces the agent's
   // own answer in one line per turn.
   const loggedRecordOutcome: (outcome: TurnOutcome) => void = (outcome) => {
+    if (outcome.decision === "reply" && !turnHadSuccessfulSend) {
+      process.stderr.write(
+        `meshcore-elmer: WARNING — agent reported decision="reply" but did not ` +
+          `successfully call send_mesh_message in this turn. The mesh got NOTHING ` +
+          `— the agent's free-form model output (agent.message) does not transmit. ` +
+          `Reason given: "${outcome.reason}". Likely a prompt-following regression.\n`,
+      );
+    }
+    // Reset for the next turn. onTurnFired also resets at coalesced-window
+    // start; this covers the autonomous-turn path (which does not fire
+    // onTurnFired) and is belt-and-braces for the coalesced path.
+    turnHadSuccessfulSend = false;
     logInfo(`turn → ${outcome.decision}: ${outcome.reason}`);
     recorder.recordOutcome(outcome);
   };
@@ -583,8 +605,11 @@ export async function main(): Promise<BootHandles> {
     onError: (err) => {
       logError("coalescer turn error", err);
     },
-    // Observability: one line per coalesced-window fire.
+    // Observability: one line per coalesced-window fire. Also resets the
+    // per-turn `turnHadSuccessfulSend` flag so the "reply without send"
+    // guard checked in loggedRecordOutcome starts fresh.
     onTurnFired: ({ threadKey, eventCount, isPriority }) => {
+      turnHadSuccessfulSend = false;
       logInfo(
         `window thread=${threadKey} events=${eventCount}` +
           (isPriority ? " priority=true" : "") +
@@ -594,7 +619,16 @@ export async function main(): Promise<BootHandles> {
     // Observability: one line per tool dispatch — including refractory blocks
     // that never reach the inner facade. Suppress `report_outcome` because
     // its decoded outcome is already logged via `loggedRecordOutcome`.
+    // Also feeds the `turnHadSuccessfulSend` flag — a non-error
+    // send_mesh_message result is what makes `decision:"reply"` a real reply.
     onToolResult: ({ name, input, result, refractoryBlocked }) => {
+      if (
+        name === "send_mesh_message" &&
+        !refractoryBlocked &&
+        !result.content.startsWith("error:")
+      ) {
+        turnHadSuccessfulSend = true;
+      }
       const line = formatToolResult(name, input, result, refractoryBlocked);
       if (line !== "") logInfo(line);
     },
