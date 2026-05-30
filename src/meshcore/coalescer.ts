@@ -509,8 +509,17 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
             // Priority survives a hold so the bypass is preserved.
             t.priority = wasPriority;
           } else if (decision === "reply") {
-            // Arm refractory iff the executor actually transmitted.
-            if (t.transmittedThisTurn) {
+            // Arm refractory iff the executor actually transmitted, AND the
+            // thread is a **channel** thread. PRD §5.4 wording is in terms of
+            // bounding the bot's share of shared LoRa airtime and breaking
+            // bot↔human feedback loops on a public channel. A direct message
+            // is 1-1: there is no shared airtime to bound and the operator
+            // expects the conversation to flow. Silencing DM follow-ups for
+            // 120 s actively breaks the use case (operator addresses the bot,
+            // bot replies once, then everything else gets blocked at the
+            // executor). Channel thread keys start with `channel:` (see
+            // `threadKeyOfEvent`); contact thread keys start with `contact:`.
+            if (t.transmittedThisTurn && t.key.startsWith("channel:")) {
               t.refractoryUntil = inputs.clock.now() + REFRACTORY;
             }
           }

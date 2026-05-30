@@ -11,21 +11,28 @@
  * the **second** `send_mesh_message` reaches the device after a `reply`
  * just armed refractory.
  *
+ * The test drives a **channel** thread (not DM) because refractory only arms
+ * on channel threads — PRD §5.4 wording is about bounding the bot's share of
+ * shared LoRa airtime and breaking feedback loops on a public channel. DMs
+ * are 1-1 (no shared airtime, operator-driven conversation) and are
+ * exempted; that case is pinned by the "DMs are not refractory-bound" test
+ * in `test/coalescer.test.ts`.
+ *
  * The test drives:
  *
- * 1. A DM from alice → wait past WINDOW_DIRECTED → the coalescer fires one
+ * 1. A channel post → wait past WINDOW_CHANNEL → the coalescer fires one
  *    turn whose script calls `send_mesh_message` then `report_outcome(reply)`.
- *    Refractory is now armed on `contact:<aliceKey>`.
- * 2. A second DM from alice → wait past WINDOW_DIRECTED → the coalescer
- *    fires a second turn whose script calls `send_mesh_message` again.
+ *    Refractory is now armed on `channel:3`.
+ * 2. A second channel post → wait past WINDOW_CHANNEL → the coalescer fires
+ *    a second turn whose script calls `send_mesh_message` again.
  *
  * Asserts:
  *
  * - The second `send_mesh_message` returns an error-shaped `ToolResult`
  *   prefixed with `"error: send_mesh_message blocked by refractory ..."`.
- * - The sim's `commandLog` records **exactly one** `sendTextMessage` call —
- *   the first reply got through, the second was blocked at the executor
- *   seam and never reached the device.
+ * - The sim's `commandLog` records **exactly one** `sendChannelTextMessage`
+ *   call — the first reply got through, the second was blocked at the
+ *   executor seam and never reached the device.
  *
  * No `wrappedExecutor` / holder pattern: the harness gives the bridge the
  * raw `executor` from `createTools(...)` and the raw `coalescer` from
@@ -51,7 +58,7 @@ import {
 import { createTools } from "../src/agent/tools.js";
 import {
   createCoalescer,
-  WINDOW_DIRECTED_DEFAULT_MS,
+  WINDOW_CHANNEL_DEFAULT_MS,
 } from "../src/meshcore/coalescer.js";
 import { EventLog } from "../src/meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "../src/meshcore/mcp-client.js";
@@ -60,7 +67,11 @@ import { FakeAgentSession, scriptTurn } from "./helpers/fake-session.js";
 import { makeSimServer } from "./helpers/sim-server.js";
 import type { SimServer } from "./helpers/sim-server.js";
 
-/** A small world with a single contact "alice" we can DM the home node from. */
+/**
+ * A small world with one contact + a channel. The channel is what we test
+ * refractory against — PRD §5.4 / coalescer.ts arms refractory only on
+ * channel threads (shared LoRa airtime), not DMs (1-1 conversations).
+ */
 function world() {
   return defineWorld({
     homeNodeId: "home",
@@ -70,14 +81,24 @@ function world() {
   });
 }
 
-/** Two DMs from alice, the second well inside the refractory window. */
-function twoDms(): Scenario {
+/** Two channel posts, the second well inside the refractory window. */
+function twoChannelPosts(): Scenario {
   return scenario([
-    at("1s", { kind: "message", from: "alice", text: "first ping" }),
-    // The second arrives 20s after the first — well under REFRACTORY (120s).
-    // It also arrives after the first window's debounce closes (the first
-    // window fires at t ≈ 1s + WINDOW_DIRECTED = 13s).
-    at("30s", { kind: "message", from: "alice", text: "second ping" }),
+    at("1s", {
+      kind: "channelMessage",
+      from: "alice",
+      channel: 3,
+      text: "first ping",
+    }),
+    // The second arrives 60s after the first — well under REFRACTORY (120s).
+    // It also arrives after the first window's debounce closes (first
+    // window fires at t ≈ 1s + WINDOW_CHANNEL = 31s).
+    at("70s", {
+      kind: "channelMessage",
+      from: "alice",
+      channel: 3,
+      text: "second ping",
+    }),
   ]);
 }
 
@@ -101,8 +122,8 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     }
   });
 
-  it("a second DM within REFRACTORY produces a refractory-blocked send and ONE sendTextMessage on the sim", async () => {
-    harness = await makeSimServer({ world: world(), scenario: twoDms() });
+  it("a second CHANNEL post within REFRACTORY produces a refractory-blocked send and ONE channel send on the sim", async () => {
+    harness = await makeSimServer({ world: world(), scenario: twoChannelPosts() });
     const mcp = new MeshcoreMcpClient(harness.clientTransport);
     await mcp.connect();
     client = mcp;
@@ -126,7 +147,7 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     const session = new FakeAgentSession([
       scriptTurn({
         tools: [
-          { name: "send_mesh_message", input: { target: "alice", text: "ack 1" } },
+          { name: "send_mesh_message", input: { target: "#3", text: "ack 1" } },
           {
             name: "report_outcome",
             input: { decision: "reply", reason: "first reply" },
@@ -136,7 +157,7 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
       }),
       scriptTurn({
         tools: [
-          { name: "send_mesh_message", input: { target: "alice", text: "ack 2" } },
+          { name: "send_mesh_message", input: { target: "#3", text: "ack 2" } },
           {
             name: "report_outcome",
             input: { decision: "reply", reason: "tried again" },
@@ -172,18 +193,18 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
 
     await bridge.start();
 
-    // Advance past the first DM + WINDOW_DIRECTED so the first turn fires.
-    // First DM is at t=1s; window closes at t = 1s + 12s = 13s.
-    await harness.advance(`${2_000 + WINDOW_DIRECTED_DEFAULT_MS}ms`);
+    // Advance past the first channel post + WINDOW_CHANNEL so the first turn
+    // fires. First post is at t=1s; window closes at t = 1s + 30s = 31s.
+    await harness.advance(`${2_000 + WINDOW_CHANNEL_DEFAULT_MS}ms`);
     await harness.flush();
     await bridge.flush();
 
-    // First turn ran; it sent "ack 1" and armed refractory.
+    // First turn ran; it sent "ack 1" and armed refractory on the channel.
     expect(session.turns).toHaveLength(1);
 
-    // Advance to the second DM (scenario at t=30s) + its window (12s).
-    // We're currently at ~14s; advance another 30s to clear t=44s comfortably.
-    await harness.advance(`${30_000 + WINDOW_DIRECTED_DEFAULT_MS}ms`);
+    // Advance to the second post (scenario at t=70s) + its window (30s).
+    // We're currently at ~32s; advance another 70s to clear t=102s comfortably.
+    await harness.advance(`${70_000 + WINDOW_CHANNEL_DEFAULT_MS}ms`);
     await harness.flush();
     await bridge.flush();
 
@@ -200,12 +221,12 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
       /^error: send_mesh_message blocked by refractory/,
     );
 
-    // --- Assertion 2: the sim recorded EXACTLY ONE sendTextMessage. ---
+    // --- Assertion 2: the sim recorded EXACTLY ONE channel send. ---
     // The first reply got out; the second was blocked at the executor seam
     // and never reached `meshcore-mcp.send_message`, so the SimConnection
-    // never saw a second `sendTextMessage` command.
+    // never saw a second `sendChannelTextMessage` command.
     const sendCommands = harness.sim.commandLog.filter(
-      (c) => c.method === "sendTextMessage",
+      (c) => c.method === "sendChannelTextMessage",
     );
     expect(sendCommands).toHaveLength(1);
     expect(sendCommands[0]?.args).toMatchObject({ text: "ack 1" });

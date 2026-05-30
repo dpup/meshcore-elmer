@@ -120,7 +120,7 @@ function headlineWorld(): MeshWorld {
  *
  * - **0s — 5s**: scenario 1 — public-channel burst (#7 general) at 0.5/2/4s.
  * - **45s**: scenario 2a — DM from alice ("ping me back").
- * - **80s**: scenario 2b — second DM from alice (within refractory).
+ * - **80s**: scenario 2b — second DM from alice (DMs are not refractory-bound).
  * - **220s**: scenario 3 — admin-channel operator message (verified) ⇒ reboot.
  * - **400s**: scenario 4 — public-channel "rocky-ridge reboot please".
  * - **550s**: scenario 5 — DM from operator ("admin: reboot rocky-ridge").
@@ -264,11 +264,10 @@ function headlineScripts(): ScriptedTurn[] {
       ],
       outcome: { decision: "reply", reason: "directly addressed" },
     }),
-    // 2b. Second DM from alice within REFRACTORY — agent attempts another
-    // reply; the coalescer's refractory gate short-circuits the send, the
-    // executor returns an error-shaped ToolResult, and the agent then
-    // reports `reply` anyway (the §5.4 contract: the airtime guard is at
-    // the executor seam, not the outcome).
+    // 2b. Second DM from alice within what *would* be REFRACTORY on a
+    // channel. DMs are exempt from refractory (PRD §5.4 — refractory bounds
+    // bot share of *shared* LoRa airtime; DMs are 1-1 and the operator
+    // expects the conversation to flow). Both sends transmit.
     scriptTurn({
       tools: [
         {
@@ -277,10 +276,10 @@ function headlineScripts(): ScriptedTurn[] {
         },
         {
           name: "report_outcome",
-          input: { decision: "reply", reason: "second reply attempt" },
+          input: { decision: "reply", reason: "follow-up answered" },
         },
       ],
-      outcome: { decision: "reply", reason: "second reply attempt" },
+      outcome: { decision: "reply", reason: "follow-up answered" },
     }),
     // 3. Admin-channel admin_command(rocky-ridge, reboot) — authorized.
     scriptTurn({
@@ -685,7 +684,9 @@ describe("M8 headline acceptance — full stack over the sim", () => {
     // supervisor's #7 announcement — not 3 channel transmits).
 
     // -----------------------------------------------------------------
-    // Sub-scenario 2: DM to home → reply + refractory.
+    // Sub-scenario 2: DM to home → reply, then follow-up DM → reply.
+    // DMs are NOT refractory-bound (PRD §5.4 — the airtime guard is for
+    // shared channels, not 1-1 conversations). Both sends transmit.
     // -----------------------------------------------------------------
     // Turn 1: first DM ⇒ send_mesh_message + reply
     const turn1 = r.session.turns[1];
@@ -694,18 +695,15 @@ describe("M8 headline acceptance — full stack over the sim", () => {
     const send1 = turn1?.calls.find((c) => c.name === "send_mesh_message");
     expect(send1?.result?.content).not.toMatch(/^error:/);
 
-    // Turn 2: second DM ⇒ send blocked by refractory.
+    // Turn 2: second DM ⇒ send also succeeds (no refractory on DM threads).
     const turn2 = r.session.turns[2];
     expect(turn2?.ctx.kind).toBe("contact");
     const send2 = turn2?.calls.find((c) => c.name === "send_mesh_message");
-    expect(send2?.result?.content).toMatch(
-      /^error: send_mesh_message blocked by refractory/,
-    );
+    expect(send2?.result?.content).not.toMatch(/^error:/);
 
-    // Exactly ONE outbound DM landed (the first; the second was blocked).
-    // Filter on non-CliData sends (CliData is admin remote dispatch);
-    // M3's send_mesh_message passes no explicit txtType so the sim records
-    // it as undefined / Plain.
+    // BOTH outbound DMs landed. Filter on non-CliData sends (CliData is
+    // admin remote dispatch); M3's send_mesh_message passes no explicit
+    // txtType so the sim records it as undefined / Plain.
     const dmSendCommands = r.harness.sim.commandLog.filter(
       (c) =>
         c.method === "sendTextMessage" &&
@@ -715,7 +713,7 @@ describe("M8 headline acceptance — full stack over the sim", () => {
       (c) => (c.args as { text?: string }).text,
     );
     expect(aliceTexts).toContain("yes, bridge is up");
-    expect(aliceTexts).not.toContain("still up"); // the refractory-blocked one
+    expect(aliceTexts).toContain("still up");
 
     // -----------------------------------------------------------------
     // Sub-scenario 3: admin-channel reboot → executed + audit.

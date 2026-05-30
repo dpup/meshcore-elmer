@@ -372,13 +372,19 @@ describe("M5 coalescer — `hold` re-arms the buffer (PRD §5.3)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Refractory blocks a second transmit — after a successful reply turn,
-// another DM arrives within REFRACTORY; the executor returns an error-shaped
-// ToolResult and ONLY ONE send_mesh_message ran.
+// 4. Refractory blocks a second transmit on **channel** threads — after a
+// successful reply turn on a public channel, another channel post arrives
+// within REFRACTORY; the executor returns an error-shaped ToolResult and
+// ONLY ONE send_mesh_message ran.
+//
+// Channel-only is the intent of PRD §5.4: refractory bounds the bot's share
+// of *shared* LoRa airtime and breaks bot↔human feedback loops on a public
+// channel. DMs are 1-1 — there's no shared airtime to bound and the operator
+// expects the back-and-forth to flow. The next scenario pins the DM case.
 // ---------------------------------------------------------------------------
 
-describe("M5 coalescer — refractory blocks a second transmit (PRD §5.4)", () => {
-  it("a second DM within REFRACTORY drives a turn whose send_mesh_message is refractory-blocked", async () => {
+describe("M5 coalescer — refractory blocks a second transmit on channels (PRD §5.4)", () => {
+  it("a second channel post within REFRACTORY drives a turn whose send_mesh_message is refractory-blocked", async () => {
     const h = makeHarness();
     // Turn 1: reply + send.
     h.session.script(
@@ -386,7 +392,7 @@ describe("M5 coalescer — refractory blocks a second transmit (PRD §5.4)", () 
         tools: [
           {
             name: "send_mesh_message",
-            input: { target: ALICE_PUBKEY, text: "first reply" },
+            input: { target: "#3", text: "first reply" },
           },
           {
             name: "report_outcome",
@@ -402,7 +408,7 @@ describe("M5 coalescer — refractory blocks a second transmit (PRD §5.4)", () 
         tools: [
           {
             name: "send_mesh_message",
-            input: { target: ALICE_PUBKEY, text: "second reply" },
+            input: { target: "#3", text: "second reply" },
           },
           {
             name: "report_outcome",
@@ -413,7 +419,72 @@ describe("M5 coalescer — refractory blocks a second transmit (PRD §5.4)", () 
       }),
     );
 
-    h.push(dmEvent(1, 0, "hello"));
+    h.push(channelEvent(1, 0, "hello channel"));
+    await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
+    await h.flush();
+
+    expect(h.session.turns).toHaveLength(1);
+    expect(h.sendCalls).toEqual([{ target: "#3", text: "first reply" }]);
+    expect(h.canTransmit("channel:3")).toBe(false);
+
+    // A new channel post arrives well within REFRACTORY (120 s).
+    h.push(channelEvent(2, 20_000, "anyone copy"));
+    await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
+    await h.flush();
+
+    expect(h.session.turns).toHaveLength(2);
+    // The second turn's send_mesh_message call was refractory-blocked at
+    // the executor seam — sendCalls stays length 1.
+    expect(h.sendCalls).toEqual([{ target: "#3", text: "first reply" }]);
+    const turn2 = h.session.turns[1];
+    const sendCall = turn2?.calls.find((c) => c.name === "send_mesh_message");
+    expect(sendCall?.result?.content).toMatch(/^error: send_mesh_message blocked by refractory/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4b. **DMs are NOT refractory-bound** — refractory in PRD §5.4 is about
+// shared-airtime channels. A 1-1 direct message is the operator addressing
+// the bot and expects responses to flow. The coalescer must let two
+// consecutive DM replies on the same thread go through without blocking the
+// second.
+// ---------------------------------------------------------------------------
+
+describe("M5 coalescer — direct messages are not refractory-bound (PRD §5.4 nuance)", () => {
+  it("two DM replies within REFRACTORY both transmit; canTransmit stays true", async () => {
+    const h = makeHarness();
+    h.session.script(
+      scriptTurn({
+        tools: [
+          {
+            name: "send_mesh_message",
+            input: { target: ALICE_PUBKEY, text: "first reply" },
+          },
+          {
+            name: "report_outcome",
+            input: { decision: "reply", reason: "answered" },
+          },
+        ],
+        outcome: { decision: "reply", reason: "answered" },
+      }),
+    );
+    h.session.script(
+      scriptTurn({
+        tools: [
+          {
+            name: "send_mesh_message",
+            input: { target: ALICE_PUBKEY, text: "second reply" },
+          },
+          {
+            name: "report_outcome",
+            input: { decision: "reply", reason: "follow-up" },
+          },
+        ],
+        outcome: { decision: "reply", reason: "follow-up" },
+      }),
+    );
+
+    h.push(dmEvent(1, 0, "anyone there"));
     await advance(h.clock, WINDOW_DIRECTED_DEFAULT_MS + 1_000);
     await h.flush();
 
@@ -421,24 +492,23 @@ describe("M5 coalescer — refractory blocks a second transmit (PRD §5.4)", () 
     expect(h.sendCalls).toEqual([
       { target: ALICE_PUBKEY, text: "first reply" },
     ]);
-    expect(h.canTransmit(`contact:${ALICE_PUBKEY}`)).toBe(false);
+    // DM thread — no refractory armed.
+    expect(h.canTransmit(`contact:${ALICE_PUBKEY}`)).toBe(true);
 
-    // A new DM arrives well within REFRACTORY (120s).
-    h.push(dmEvent(2, 20_000, "hi again"));
+    // A follow-up DM well inside what *would* be REFRACTORY on a channel.
+    h.push(dmEvent(2, 20_000, "how's my signal"));
     await advance(h.clock, WINDOW_DIRECTED_DEFAULT_MS + 1_000);
     await h.flush();
 
     expect(h.session.turns).toHaveLength(2);
-    // The second turn's send_mesh_message call was refractory-blocked at
-    // the executor seam — sendCalls stays length 1.
+    // The second send went through — both replies transmitted.
     expect(h.sendCalls).toEqual([
       { target: ALICE_PUBKEY, text: "first reply" },
+      { target: ALICE_PUBKEY, text: "second reply" },
     ]);
-    // The fake recorded the executor result on the second send call —
-    // verify it was an error-shaped ToolResult.
     const turn2 = h.session.turns[1];
     const sendCall = turn2?.calls.find((c) => c.name === "send_mesh_message");
-    expect(sendCall?.result?.content).toMatch(/^error: send_mesh_message blocked by refractory/);
+    expect(sendCall?.result?.content).not.toMatch(/^error:/);
   });
 });
 
@@ -449,16 +519,17 @@ describe("M5 coalescer — refractory blocks a second transmit (PRD §5.4)", () 
 // ---------------------------------------------------------------------------
 
 describe("M5 coalescer — priority lane bypasses the window (PRD §5.5)", () => {
-  it("priority-keyword DM fires after PRIORITY_WINDOW; refractory is bypassed", async () => {
+  it("priority-keyword channel post fires after PRIORITY_WINDOW; refractory is bypassed", async () => {
+    // Channel thread (not DM) because refractory only arms on channels.
     const h = makeHarness({ priorityKeywords: ["mayday", "emergency"] });
 
-    // Turn 1: a routine reply that arms refractory.
+    // Turn 1: a routine reply that arms refractory on the channel.
     h.session.script(
       scriptTurn({
         tools: [
           {
             name: "send_mesh_message",
-            input: { target: ALICE_PUBKEY, text: "ok" },
+            input: { target: "#3", text: "ok" },
           },
           {
             name: "report_outcome",
@@ -474,10 +545,7 @@ describe("M5 coalescer — priority lane bypasses the window (PRD §5.5)", () =>
         tools: [
           {
             name: "send_mesh_message",
-            input: {
-              target: ALICE_PUBKEY,
-              text: "copy your mayday, going hot",
-            },
+            input: { target: "#3", text: "copy your mayday, going hot" },
           },
           {
             name: "report_outcome",
@@ -489,26 +557,26 @@ describe("M5 coalescer — priority lane bypasses the window (PRD §5.5)", () =>
     );
 
     // Drive turn 1.
-    h.push(dmEvent(1, 0, "routine question"));
-    await advance(h.clock, WINDOW_DIRECTED_DEFAULT_MS + 1_000);
+    h.push(channelEvent(1, 0, "routine question"));
+    await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
     await h.flush();
     expect(h.session.turns).toHaveLength(1);
-    expect(h.sendCalls).toEqual([{ target: ALICE_PUBKEY, text: "ok" }]);
-    // Thread is now in refractory.
-    expect(h.canTransmit(`contact:${ALICE_PUBKEY}`)).toBe(false);
+    expect(h.sendCalls).toEqual([{ target: "#3", text: "ok" }]);
+    // Channel thread is now in refractory.
+    expect(h.canTransmit("channel:3")).toBe(false);
 
     // A priority-keyword event arrives during refractory.
-    h.push(dmEvent(2, 14_000, "MAYDAY MAYDAY, taking on water"));
-    // Advance only PRIORITY_WINDOW (3s) — well under WINDOW_DIRECTED (12s).
+    h.push(channelEvent(2, 32_000, "MAYDAY MAYDAY, taking on water"));
+    // Advance only PRIORITY_WINDOW (3s) — well under WINDOW_CHANNEL (30s).
     await advance(h.clock, PRIORITY_WINDOW_DEFAULT_MS + 500);
     await h.flush();
 
-    // The turn fired well before WINDOW_DIRECTED would have closed.
+    // The turn fired well before WINDOW_CHANNEL would have closed.
     expect(h.session.turns).toHaveLength(2);
     // The send went through — priority bypassed refractory.
     expect(h.sendCalls).toEqual([
-      { target: ALICE_PUBKEY, text: "ok" },
-      { target: ALICE_PUBKEY, text: "copy your mayday, going hot" },
+      { target: "#3", text: "ok" },
+      { target: "#3", text: "copy your mayday, going hot" },
     ]);
   });
 
