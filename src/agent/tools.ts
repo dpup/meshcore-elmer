@@ -92,6 +92,18 @@ export interface CreateToolsInputs {
    * promise lets M5+ extend it without reshaping this seam.
    */
   recordOutcome: (outcome: TurnOutcome) => void | Promise<void>;
+  /**
+   * Upper bound (chars) on `send_mesh_message` text. The MeshCore mobile
+   * client caps at 142 — over-limit sends are rejected at the bridge with
+   * an actionable error instead of landing as a silent device timeout the
+   * agent has to guess at. The cap is surfaced in the tool description so
+   * the agent knows it at prompt time.
+   *
+   * Optional so tests can omit it; defaults to {@link Infinity} (no cap),
+   * which keeps the existing test corpus unchanged. Production wires
+   * `config.messageMaxChars` from {@link ElmerConfig}.
+   */
+  messageMaxChars?: number;
 }
 
 /** The shape {@link createTools} returns — the registry + dispatcher pair. */
@@ -114,12 +126,14 @@ export interface CreatedTools {
  * directly without re-resolving them.
  */
 export function createTools(inputs: CreateToolsInputs): CreatedTools {
+  const messageMaxChars = inputs.messageMaxChars ?? Infinity;
+  const sendMeshMessageDef = buildSendMeshMessageDef(messageMaxChars);
   const tools: CustomToolDef[] = [
     GET_NODE_STATUS_DEF,
     GET_CONTACTS_DEF,
     GET_RECENT_ACTIVITY_DEF,
     GET_TELEMETRY_DEF,
-    SEND_MESH_MESSAGE_DEF,
+    sendMeshMessageDef,
     ADMIN_COMMAND_DEF,
     JOIN_CHANNEL_DEF,
     SET_NODE_PASSWORD_DEF,
@@ -139,7 +153,11 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
         case TOOL_NAMES.GET_TELEMETRY:
           return await handleGetTelemetry(inputs.mcp, input);
         case TOOL_NAMES.SEND_MESH_MESSAGE:
-          return await handleSendMeshMessage(inputs.mcp, input);
+          return await handleSendMeshMessage(
+            inputs.mcp,
+            input,
+            messageMaxChars,
+          );
         case TOOL_NAMES.ADMIN_COMMAND:
           return await handleAdminCommand(inputs.mcp, input);
         case TOOL_NAMES.JOIN_CHANNEL:
@@ -244,33 +262,54 @@ const GET_TELEMETRY_DEF: CustomToolDef = {
   },
 };
 
-const SEND_MESH_MESSAGE_DEF: CustomToolDef = {
-  type: "custom",
-  name: TOOL_NAMES.SEND_MESH_MESSAGE,
-  description:
-    "Transmit a short text message on the mesh. `target` is a contact (name or " +
-    "hex public-key prefix) or a channel (`#name`, `#index`, or a bare numeric " +
-    "index). `text` is the message body. Set `confirm: true` to wait for a " +
-    "delivery ack on a direct-message send (no-op for channels). Consumes " +
-    "shared airtime — only call when a reply has earned its place.",
-  input_schema: {
-    type: "object",
-    properties: {
-      target: {
-        type: "string",
-        description:
-          "A contact (name or hex public-key prefix) or a channel (\"#name\", \"#index\", or a bare channel index).",
+/**
+ * Build the `send_mesh_message` tool def with the configured `messageMaxChars`
+ * baked into the description. The agent sees the cap at prompt time and the
+ * bridge enforces the same number at the executor seam — one source of truth
+ * threaded through.
+ */
+function buildSendMeshMessageDef(messageMaxChars: number): CustomToolDef {
+  const capClause = Number.isFinite(messageMaxChars)
+    ? `\`text\` is the message body — capped at ${messageMaxChars} characters ` +
+      `(matches the MeshCore mobile client; a longer text is rejected by the ` +
+      `bridge with an error rather than landing as a silent device timeout, ` +
+      `so keep messages tight).`
+    : "`text` is the message body — keep it short; longer texts risk silent " +
+      "device timeouts.";
+  const textCapClause = Number.isFinite(messageMaxChars)
+    ? `The message text to transmit (max ${messageMaxChars} characters).`
+    : "The message text to transmit (keep short — long texts time out).";
+  return {
+    type: "custom",
+    name: TOOL_NAMES.SEND_MESH_MESSAGE,
+    description:
+      `Transmit a short text message on the mesh. \`target\` is a contact ` +
+      `(name or hex public-key prefix) or a channel (\`#name\`, \`#index\`, ` +
+      `or a bare numeric index). ${capClause} Set \`confirm: true\` to wait ` +
+      `for a delivery ack on a direct-message send (no-op for channels). ` +
+      `Consumes shared airtime — only call when a reply has earned its place.`,
+    input_schema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description:
+            "A contact (name or hex public-key prefix) or a channel (\"#name\", \"#index\", or a bare channel index).",
+        },
+        text: {
+          type: "string",
+          description: textCapClause,
+        },
+        confirm: {
+          type: "boolean",
+          description:
+            "Wait for and report the delivery ack — direct messages only; ignored for channels.",
+        },
       },
-      text: { type: "string", description: "The message text to transmit." },
-      confirm: {
-        type: "boolean",
-        description:
-          "Wait for and report the delivery ack — direct messages only; ignored for channels.",
-      },
+      required: ["target", "text"],
     },
-    required: ["target", "text"],
-  },
-};
+  };
+}
 
 const ADMIN_COMMAND_DEF: CustomToolDef = {
   type: "custom",
@@ -478,8 +517,9 @@ async function handleGetTelemetry(
 async function handleSendMeshMessage(
   mcp: MeshcoreMcpClient,
   input: unknown,
+  messageMaxChars: number,
 ): Promise<ToolResult> {
-  const parsed = parseSendMessageInput(input);
+  const parsed = parseSendMessageInput(input, messageMaxChars);
   if (parsed.error !== undefined) return errorResult(parsed.error);
   const result = await mcp.sendMessage(parsed.target, parsed.text, {
     confirm: parsed.confirm,
@@ -696,7 +736,10 @@ interface SendMessageParse {
   error?: string;
 }
 
-function parseSendMessageInput(input: unknown): SendMessageParse {
+function parseSendMessageInput(
+  input: unknown,
+  messageMaxChars: number,
+): SendMessageParse {
   const target = readProp(input, "target");
   const text = readProp(input, "text");
   const confirm = readProp(input, "confirm");
@@ -712,6 +755,19 @@ function parseSendMessageInput(input: unknown): SendMessageParse {
       target: "",
       text: "",
       error: "`text` is required — the message body to transmit",
+    };
+  }
+  if (text.length > messageMaxChars) {
+    return {
+      target: "",
+      text: "",
+      // Naming the limit, the actual length, and what to do about it lets
+      // the agent shrink the reply and retry without guessing at the cause
+      // (PRD §9.3 — failures are actionable, not opaque).
+      error:
+        `\`text\` is ${text.length} chars, over the ${messageMaxChars}-char ` +
+        `mesh message limit. Tighten the message and try again — longer ` +
+        `texts are silently dropped or time out on the wire.`,
     };
   }
   if (confirm !== undefined && typeof confirm !== "boolean") {

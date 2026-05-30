@@ -37,6 +37,14 @@ import { SUPERVISOR_INTERVAL_DEFAULT_MS } from "./supervisor.js";
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 
 /**
+ * Default upper bound on `send_mesh_message` text. Matches the MeshCore
+ * mobile client's cap — derived from the single-frame DM payload on the
+ * conservative SF11/SF12 envelope after encryption framing. Operators can
+ * tune via `ELMER_MESSAGE_MAX_CHARS`.
+ */
+const DEFAULT_MESSAGE_MAX_CHARS = 142;
+
+/**
  * A required-authority level for an admin command tier (PRD §9.1, §8.6). The
  * turn's authority must meet or exceed the tier's requirement; `never` always
  * rejects. The `+` form additionally routes through the confirmation flow (§4.3).
@@ -128,6 +136,21 @@ export interface ElmerConfig {
    * to `"false"`.
    */
   broadcastOnBoot: boolean;
+
+  /**
+   * Hard upper bound (chars) on `send_mesh_message` text. Default `142` —
+   * the same cap the MeshCore mobile client enforces, derived from the
+   * single-frame DM payload on the conservative SF11/SF12 envelope after
+   * encryption framing. Over-limit sends are **rejected at the bridge**
+   * with a legible error (rather than landing as a silent device timeout
+   * the agent has to guess at).
+   *
+   * The number is surfaced in the `send_mesh_message` tool description so
+   * the agent knows the constraint at prompt time. Tunable via
+   * `ELMER_MESSAGE_MAX_CHARS` (positive integer) — only raise it if you
+   * have evidence the local LoRa stack handles longer DMs cleanly.
+   */
+  messageMaxChars: number;
 
   /**
    * Operator pubkey allowlist — the DM path to operator authority (PRD §8.4
@@ -367,6 +390,10 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   channel right after `bridge.start()`. Set to `"false"` to suppress
  *   the announcements (production deploys with other observability may
  *   prefer no channel ping per restart).
+ * - `ELMER_MESSAGE_MAX_CHARS` — positive integer; cap on
+ *   `send_mesh_message` text. Default `142` (the MeshCore mobile client's
+ *   cap). Over-limit sends are rejected at the bridge with an actionable
+ *   error instead of landing as a silent device timeout.
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -430,7 +457,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     broadcastOnBoot: parseBooleanDefaultTrue(
       readVar(env, "ELMER_BROADCAST_ON_BOOT"),
     ),
+    messageMaxChars: parseMessageMaxChars(
+      readVar(env, "ELMER_MESSAGE_MAX_CHARS"),
+    ),
   };
+}
+
+/**
+ * Parse `ELMER_MESSAGE_MAX_CHARS` — positive integer (chars), the
+ * `send_mesh_message` text cap. Absent ⇒ {@link DEFAULT_MESSAGE_MAX_CHARS}.
+ * Rejects non-integer / non-positive values with an actionable message.
+ */
+function parseMessageMaxChars(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_MESSAGE_MAX_CHARS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(
+      "ELMER_MESSAGE_MAX_CHARS must be a positive integer (chars) — the " +
+        "upper bound for `send_mesh_message` text. The MeshCore mobile " +
+        `client caps at 142; default is ${DEFAULT_MESSAGE_MAX_CHARS}. ` +
+        `Got "${raw}".`,
+    );
+  }
+  return parsed;
 }
 
 /**

@@ -448,6 +448,7 @@ export async function main(): Promise<BootHandles> {
     mcp,
     eventLog,
     recordOutcome: loggedRecordOutcome,
+    messageMaxChars: config.messageMaxChars,
   });
 
   // M8: read the home node's advertised name once at startup — the

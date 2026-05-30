@@ -203,4 +203,62 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
     expect(reportCall?.result?.content).toBe("ok");
     expect(reportCall?.result?.outcome).toEqual(scripted);
   });
+
+  it("send_mesh_message rejects text over the configured messageMaxChars cap", async () => {
+    // The MeshCore mobile client caps DM text at 142 chars; over-cap sends
+    // get silently dropped or time out on the wire and look like opaque
+    // device errors to the agent. Pre-flighting the length at the bridge
+    // turns that into a clear, actionable error result the agent can act
+    // on (shrink the reply + retry).
+    harness = await makeSimServer({ world: world() });
+    const mcp = new MeshcoreMcpClient(harness.clientTransport);
+    await mcp.connect();
+    client = mcp;
+
+    const { tools, executor } = createTools({
+      mcp,
+      eventLog: new EventLog(harness.clock),
+      recordOutcome: () => {},
+      messageMaxChars: 30,
+    });
+
+    // The tool description names the configured cap so the agent sees it
+    // at prompt time, not just when the call fails.
+    const sendDef = tools.find((t) => t.name === "send_mesh_message");
+    expect(sendDef?.description).toContain("30");
+
+    const ctx: import("../../src/agent/session.js").TurnContext = {
+      kind: "contact",
+      contactKey: "alice",
+      decryptVerified: true,
+    };
+
+    // Right at the cap: passes (no device-level error here — the sim
+    // resolves "alice" and returns a sent digest).
+    const ok = await executor(
+      "send_mesh_message",
+      { target: "alice", text: "x".repeat(30) },
+      ctx,
+    );
+    expect(ok.content).not.toMatch(/^error:/);
+
+    // One char over: rejected at the bridge with the limit, the actual
+    // length, and a hint to shorten.
+    const over = await executor(
+      "send_mesh_message",
+      { target: "alice", text: "x".repeat(31) },
+      ctx,
+    );
+    expect(over.content).toMatch(/^error:/);
+    expect(over.content).toContain("31 chars");
+    expect(over.content).toContain("30-char");
+    expect(over.content).toMatch(/tighten|shorten/i);
+
+    // And nothing went out on the wire for the over-cap call (only the
+    // 30-char ok call produced a sendTextMessage on the sim).
+    const sendCommands = harness.sim.commandLog.filter(
+      (c) => c.method === "sendTextMessage",
+    );
+    expect(sendCommands).toHaveLength(1);
+  });
 });
