@@ -319,6 +319,110 @@ async function broadcastBootNotice(args: {
   }
 }
 
+/** Hex secrets compared after lower/trim, so casing differences don't false-positive. */
+function normalizeSecret(secret: string): string {
+  return secret.trim().toLowerCase();
+}
+
+/**
+ * Reconcile the resolved admin-channel slot's on-device secret against
+ * the configured one when they differ. Always warns (so the operator sees
+ * the divergence on every boot); overwrites the slot only when
+ * `authoritative` is set.
+ *
+ * Returns the channelIdx the bridge should use going forward — which is
+ * the same as the input adminChannelIdx (the slot didn't move), or
+ * `undefined` if the overwrite failed.
+ *
+ * The overwrite emits an `authoritySource: "bootstrap"` audit record on
+ * the same audit stream as the auto-create path, so observers see every
+ * channel-slot mutation regardless of provenance.
+ */
+async function reconcileAdminChannelSecret(args: {
+  mcp: MeshcoreMcpClient;
+  homeNodeName: string;
+  adminChannel: string;
+  adminChannelIdx: number;
+  configuredSecret: string;
+  onDeviceSecret: string;
+  authoritative: boolean;
+  audit: AdminAudit;
+}): Promise<number | undefined> {
+  const {
+    mcp,
+    homeNodeName,
+    adminChannel,
+    adminChannelIdx,
+    configuredSecret,
+    onDeviceSecret,
+    authoritative,
+    audit,
+  } = args;
+  const configFp = channelSecretFingerprint(configuredSecret);
+  const deviceFp = channelSecretFingerprint(onDeviceSecret);
+  process.stderr.write(
+    `meshcore-elmer: WARNING — admin channel secret mismatch on slot #${adminChannelIdx} ("${adminChannel}"):\n` +
+      `  configured: secret-${configFp}\n` +
+      `  on device:  secret-${deviceFp}\n` +
+      (authoritative
+        ? `  ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true → overwriting the device slot with the configured secret.\n` +
+          `  Operators using the OLD secret will lose channel access until they update — share the new secret out-of-band first.\n`
+        : `  The radio's existing secret wins by default. To converge:\n` +
+          `    (a) set ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true and restart (the bridge will overwrite the slot), OR\n` +
+          `    (b) clear the slot externally (companion-radio web UI, or a one-shot \`bunx @dpup/meshcore-mcp\` delete_channel) and restart — the auto-create flow then writes the configured secret.\n` +
+          `  Either way, operators using the OLD secret lose access until they update; pre-share the new value first.\n`),
+  );
+  if (!authoritative) {
+    return adminChannelIdx;
+  }
+  try {
+    const result = await mcp.setChannel({
+      name: adminChannel,
+      secret: configuredSecret,
+      index: adminChannelIdx,
+    });
+    logInfo(
+      `admin channel secret overwritten — slot #${result.index} now holds the configured secret`,
+    );
+    audit.record({
+      ts: 0,
+      targetNode: homeNodeName,
+      command: "join_channel",
+      tier: "config",
+      turnAuthority: undefined,
+      authoritySource: "bootstrap",
+      requiredAuthority: "operator",
+      decision: "allow",
+      trigger: { kind: "bootstrap" },
+      outcome: "executed",
+      resultSummary:
+        `overwrote admin-channel slot index=${result.index} name=${JSON.stringify(result.name)} ` +
+        `(reconciled to configured secret)`,
+    });
+    return result.index;
+  } catch (err) {
+    logError(
+      `failed to overwrite admin channel slot #${adminChannelIdx} with the configured secret — ` +
+        `the channel remains on its old key (operators on the old key still have access)`,
+      err,
+    );
+    audit.record({
+      ts: 0,
+      targetNode: homeNodeName,
+      command: "join_channel",
+      tier: "config",
+      turnAuthority: undefined,
+      authoritySource: "bootstrap",
+      requiredAuthority: "operator",
+      decision: "allow",
+      trigger: { kind: "bootstrap" },
+      outcome: "error",
+      resultSummary: `error: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    return adminChannelIdx;
+  }
+}
+
 /**
  * Provision the admin channel at boot — the same device-layer
  * `set_channel` write that the runtime `join_channel` tool drives,
@@ -563,6 +667,27 @@ export async function main(): Promise<BootHandles> {
       logInfo(
         `admin channel "${config.adminChannel}" resolved to channelIdx=${adminChannelIdx}`,
       );
+      // The slot existed — check whether its on-device secret matches the
+      // configured one. Mismatch always warns; an opt-in flag converts the
+      // warning to an overwrite.
+      const resolvedSlot = channels.find((c) => c.index === adminChannelIdx);
+      if (
+        resolvedSlot !== undefined &&
+        config.adminChannelSecret !== undefined &&
+        normalizeSecret(resolvedSlot.secret) !==
+          normalizeSecret(config.adminChannelSecret)
+      ) {
+        adminChannelIdx = await reconcileAdminChannelSecret({
+          mcp,
+          homeNodeName,
+          adminChannel: config.adminChannel,
+          adminChannelIdx,
+          configuredSecret: config.adminChannelSecret,
+          onDeviceSecret: resolvedSlot.secret,
+          authoritative: config.adminChannelSecretAuthoritative,
+          audit,
+        });
+      }
     }
   } catch (err) {
     logError(

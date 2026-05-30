@@ -108,14 +108,36 @@ export interface ElmerConfig {
    * the bridge has to auto-create the slot, this is the key the radio
    * persists — so the operator can pre-decide the secret, share it with
    * operators out-of-band, then bring the bridge up and have everything
-   * align without copying back from the bridge log. When the slot already
-   * exists this value is ignored (the device's existing key wins).
+   * align without copying back from the bridge log.
+   *
+   * When the slot already exists, by default this value is *advisory*: the
+   * radio's existing secret wins (since the channel may be shared with
+   * other devices that hold the old key). The bridge logs a WARNING when
+   * the configured secret and the on-device secret disagree, naming both
+   * fingerprints. Operators who want the env var to be authoritative —
+   * "force the radio's slot to match my config on every boot" — set
+   * {@link adminChannelSecretAuthoritative} to `true`.
    *
    * If absent AND auto-create fires, `meshcore-mcp` mints a random key and
    * the bridge logs it loudly on a one-off banner line for the operator
    * to copy into their companion device.
    */
   adminChannelSecret?: string;
+
+  /**
+   * When `true`, the configured {@link adminChannelSecret} is treated as
+   * the source of truth: at boot, if the resolved admin-channel slot's
+   * secret on the radio doesn't match the env-var value, the bridge calls
+   * `set_channel` to overwrite the slot. **Operators using the old secret
+   * lose access on the channel until they update too** — share the new
+   * secret out-of-band before flipping this.
+   *
+   * Default `false` — the radio's existing slot wins on a mismatch (a
+   * WARNING fires either way, naming both fingerprints, so the operator
+   * always sees the divergence). Opt-in via
+   * `ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true`.
+   */
+  adminChannelSecretAuthoritative: boolean;
 
   /**
    * The static admin-node allowlist and per-node tier→authority policy (PRD
@@ -378,7 +400,15 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   the home radio at startup if the slot is missing.
  * - `ELMER_ADMIN_CHANNEL_SECRET` — 32-hex-character (16-byte) secret used
  *   when auto-creating the admin channel. Lets you pre-share the key
- *   out-of-band; ignored if the channel already exists.
+ *   out-of-band. When the channel already exists, by default the radio's
+ *   on-device secret wins (a WARNING fires on mismatch); set
+ *   `ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true` to make the env var
+ *   authoritative and have the bridge overwrite the slot on every boot.
+ * - `ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE` — when `"true"`, the
+ *   configured admin-channel secret overrides the radio's existing slot
+ *   on mismatch (the bridge calls `set_channel` at boot to reconcile).
+ *   Off by default — operators using the OLD key lose access until they
+ *   update, so the flag exists to require explicit opt-in.
  * - `ELMER_OPERATOR_PUBKEYS` — JSON array of operator MeshCore companion-
  *   node public keys (hex, ≥ 12 chars each). A verified DM from any
  *   matching sender resolves to operator authority, parallel to a verified
@@ -430,6 +460,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
   const autoCreateAdminChannel = parseBoolean(
     readVar(env, "ELMER_AUTO_CREATE_ADMIN_CHANNEL"),
   );
+  const adminChannelSecretAuthoritative = parseBoolean(
+    readVar(env, "ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE"),
+  );
 
   const args = parseMcpArgs(readVar(env, "ELMER_MCP_ARGS"));
   const mcpEnv = parseMcpEnv(readVar(env, "ELMER_MCP_ENV"));
@@ -449,6 +482,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     adminChannel,
     autoCreateAdminChannel,
     adminChannelSecret,
+    adminChannelSecretAuthoritative,
     adminPolicy,
     operatorPubkeys,
     supervisor: { intervalMs: supervisorIntervalMs },
