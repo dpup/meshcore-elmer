@@ -9,9 +9,12 @@
  * default** and only runs when the environment names a real device transport.
  *
  * Enable it by setting `MESHCORE_HOST` (the home node's tailnet IP/host); the
- * subprocess is launched with `ELMER_MCP_COMMAND` (default `"meshcore-mcp"`) and
- * `MESHCORE_HOST`/`MESHCORE_PORT` forwarded into its environment. The assertions
- * mirror the in-process M0 test: `survey_mesh` and `get_node_health` round-trip.
+ * subprocess is launched with `ELMER_MCP_COMMAND` (default `"meshcore-mcp"`),
+ * `ELMER_MCP_ARGS` (a JSON string-array, default `[]` — matches the
+ * `src/config.ts` parsing so a `.env.local` that uses e.g. `bunx
+ * @dpup/meshcore-mcp` works here too), and `MESHCORE_HOST`/`MESHCORE_PORT`
+ * forwarded into its environment. The assertions mirror the in-process M0
+ * test: `survey_mesh` and `get_node_health` round-trip.
  */
 
 import { afterAll, describe, expect, it } from "vitest";
@@ -41,9 +44,25 @@ describeLive("MeshcoreMcpClient over a meshcore-mcp subprocess (live)", () => {
       env.MESHCORE_PORT = process.env.MESHCORE_PORT;
     }
 
+    // Match the production `src/config.ts` parsing: ELMER_MCP_ARGS is a JSON
+    // string-array. Default to `[]` so a globally-installed `meshcore-mcp`
+    // binary still works without it.
+    const argsRaw = process.env.ELMER_MCP_ARGS;
+    let args: string[] = [];
+    if (argsRaw !== undefined && argsRaw.trim() !== "") {
+      const parsed: unknown = JSON.parse(argsRaw);
+      if (
+        !Array.isArray(parsed) ||
+        !parsed.every((s): s is string => typeof s === "string")
+      ) {
+        throw new Error("ELMER_MCP_ARGS must be a JSON array of strings");
+      }
+      args = parsed;
+    }
+
     const mcp = MeshcoreMcpClient.subprocess({
       command: process.env.ELMER_MCP_COMMAND ?? "meshcore-mcp",
-      args: [],
+      args,
       env,
     });
     await mcp.connect();
