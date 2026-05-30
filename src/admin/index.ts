@@ -42,8 +42,10 @@
  *
  * The coalescer's internal `wrappedExecutor` (refractory) runs first; if
  * it short-circuits a `send_mesh_message` it never reaches the M8 wrap.
- * The wrap intercepts only `admin_command`; every other tool name passes
- * through to `inner` unchanged.
+ * The wrap intercepts the operator-gated tools registered in
+ * {@link GATED_TOOL_HANDLERS} (`admin_command`, `join_channel`, and Phase-2
+ * `set_node_password`); every other tool name passes through to `inner`
+ * unchanged.
  *
  * ### Fail-closed
  *
@@ -53,15 +55,21 @@
  * `previewBuilder` throw is the same. The inner executor is never called
  * on any of these paths.
  *
- * ### `inner` is the M3 facade — `admin_command` is gated, not wrapped
+ * ### `inner` is the M3 facade — gated tools are intercepted, not wrapped
  *
  * The wrap intercepts the call **before** the inner executor and dispatches
  * the inner only on `allow` or `confirm-approved`. So:
  *
- * - On `reject` / `confirm-denied`, the inner executor never sees
- *   `admin_command` and the device layer is never contacted.
+ * - On `reject` / `confirm-denied`, the inner executor never sees the
+ *   gated tool call and the device layer is never contacted.
  * - On `allow` / `confirm-approved`, the inner executor runs the M3 facade,
- *   which calls `meshcore-mcp`'s `admin` — the established path.
+ *   which calls `meshcore-mcp`'s `admin` / `set_channel` — the
+ *   established path.
+ *
+ * The post-dispatch audit distinguishes a real success
+ * (`outcome: "executed"`) from a transport failure that the M3 facade
+ * error-shaped (`outcome: "error"`, content begins with `"error:"`) so
+ * operators grepping `outcome:"executed"` aren't conflating the two.
  */
 
 import type { Clock, RiskTier } from "@dpup/meshcore-mcp";
@@ -80,10 +88,13 @@ import type {
 
 import { isKnownCommand, tierOf } from "./commands.js";
 import { decide, resolveTurnAuthority } from "./authz.js";
-import type { GateDecision, TurnAuthority } from "./authz.js";
+import type {
+  GateDecision,
+  ResolvedAuthority,
+  TurnAuthority,
+} from "./authz.js";
 import type { AdminAudit, AdminAuditRecord, AuditTrigger } from "./audit.js";
 import type { AdminPolicy } from "./policy.js";
-import type { Authority } from "../config.js";
 
 // ---------------------------------------------------------------------------
 // Inputs / wrap
@@ -134,9 +145,13 @@ export interface WithAdminAuthzInputs {
 
 /**
  * Compose the M8 admin authorization wrap around an inner {@link
- * ToolExecutor}. Non-`admin_command` calls pass through to `inner`
- * unchanged. `admin_command` calls flow through the 5-step pipeline at the
- * top of this file.
+ * ToolExecutor}. Operator-gated tools (`admin_command`, `join_channel` —
+ * `set_node_password` in Phase 2) flow through per-tool handlers
+ * registered in {@link GATED_TOOL_HANDLERS}; every other tool name passes
+ * through to `inner` unchanged.
+ *
+ * Adding a new operator-gated tool means writing one handler and adding
+ * one entry to the registry — no third branch added to a switch.
  *
  * The returned executor never throws across the boundary; every error
  * path is encoded as an error-shaped {@link ToolResult} and a
@@ -146,310 +161,419 @@ export function withAdminAuthz(
   inner: ToolExecutor,
   inputs: WithAdminAuthzInputs,
 ): ToolExecutor {
-  const resolveOpts = {
+  const resolveOpts: ResolveOpts = {
     adminChannelIdx: inputs.adminChannelIdx,
     operatorPubkeys: inputs.operatorPubkeys,
   };
   return async (name, input, ctx): Promise<ToolResult> => {
-    // Two operator-gated tools at present: admin_command and join_channel.
-    // Everything else passes through unchanged. set_node_password joins this
-    // list in Phase 2 (see docs/plans/2026-05-31-trusted-operators.md).
-    if (name === TOOL_NAMES.JOIN_CHANNEL) {
-      return handleJoinChannel(inner, inputs, resolveOpts, input, ctx);
-    }
-    if (name !== TOOL_NAMES.ADMIN_COMMAND) {
-      return inner(name, input, ctx);
-    }
+    const handler = GATED_TOOL_HANDLERS.get(name);
+    if (handler === undefined) return inner(name, input, ctx);
+    return handler({ inner, inputs, resolveOpts, name, input, ctx });
+  };
+}
 
-    // ---- parse input shape -----------------------------------------------
-    const parsed = parseAdminCommandInput(input);
-    if (parsed.error !== undefined) {
-      const resolved = resolveTurnAuthority(ctx, resolveOpts);
-      const rec: AdminAuditRecord = {
-        ts: 0, // sink stamps via clock
-        targetNode: parsed.targetNode ?? "",
-        command: parsed.command ?? "",
-        tier: "unknown",
-        params: undefined,
-        turnAuthority: resolved.authority,
-        authoritySource: resolved.source,
-        requiredAuthority: "unknown",
-        decision: "rejected",
-        rejectReason: parsed.error,
-        trigger: triggerOf(ctx),
-        outcome: "rejected",
-      };
-      safeAudit(inputs, rec);
-      return errorResult(parsed.error);
-    }
+// ---------------------------------------------------------------------------
+// Per-tool gated handlers — registered in GATED_TOOL_HANDLERS below. Each
+// handler owns its own audit-record shape and decides the flow (parse →
+// authority → policy → decide → confirm? → dispatch); the shared helpers
+// (resolveTurnAuthority, decide, confirm wrap, outcome derivation) keep
+// the wiring uniform across handlers.
+// ---------------------------------------------------------------------------
 
-    const { targetNode, command, params } = parsed;
+type ResolveOpts = {
+  adminChannelIdx: number | undefined;
+  operatorPubkeys: readonly string[];
+};
 
-    // ---- step 1: tier classification (the registry) ----------------------
-    if (!isKnownCommand(command)) {
-      const reason = `unknown admin command "${command}"`;
-      const resolved = resolveTurnAuthority(ctx, resolveOpts);
-      const rec: AdminAuditRecord = {
-        ts: 0,
-        targetNode,
-        command,
-        tier: "unknown",
-        params,
-        turnAuthority: resolved.authority,
-        authoritySource: resolved.source,
-        requiredAuthority: "unknown",
-        decision: "rejected",
-        rejectReason: reason,
-        trigger: triggerOf(ctx),
-        outcome: "rejected",
-      };
-      safeAudit(inputs, rec);
-      return errorResult(`admin_command rejected: ${reason}`);
-    }
+interface GateCtx {
+  inner: ToolExecutor;
+  inputs: WithAdminAuthzInputs;
+  resolveOpts: ResolveOpts;
+  name: string;
+  input: unknown;
+  ctx: TurnContext;
+}
 
-    // tierOf returns RiskTier because isKnownCommand is true. The `?? "read"`
-    // is unreachable defense — `tierOf` cannot return undefined here, but
-    // the type narrows that way and asserting non-null would be a lie.
-    const tier: RiskTier = tierOf(command) ?? "read";
+type GatedToolHandler = (gate: GateCtx) => Promise<ToolResult>;
 
-    // ---- step 2: target allowlist ----------------------------------------
-    if (!inputs.policy.isAllowlisted(targetNode)) {
-      const reason =
-        `target "${targetNode}" is not on the admin node allowlist ` +
-        `(home is implicit; remote nodes must be configured)`;
-      const resolved = resolveTurnAuthority(ctx, resolveOpts);
-      const rec: AdminAuditRecord = {
-        ts: 0,
-        targetNode,
-        command,
-        tier,
-        params,
-        turnAuthority: resolved.authority,
-        authoritySource: resolved.source,
-        requiredAuthority: "never",
-        decision: "rejected",
-        rejectReason: reason,
-        trigger: triggerOf(ctx),
-        outcome: "rejected",
-      };
-      safeAudit(inputs, rec);
-      return errorResult(`admin_command rejected: ${reason}`);
-    }
+/**
+ * Gate `admin_command` — the §8.4 / §8.6 pipeline:
+ *
+ *  1. Parse the agent's input.
+ *  2. Tier-classify (`ADMIN_COMMANDS`); unknown ⇒ reject.
+ *  3. Allowlist-check the target (`policy.isAllowlisted`); not on the
+ *     list ⇒ reject (PRD §8.7).
+ *  4. Resolve turn authority + look up `policy.required(target, tier)`.
+ *  5. `decide` → allow / confirm / reject.
+ *  6. Allow ⇒ dispatch; confirm ⇒ M7 confirmer; reject ⇒ audit + error.
+ *
+ * Every branch writes one {@link AdminAuditRecord}. Never throws.
+ */
+const handleAdminCommand: GatedToolHandler = async (gate) => {
+  const { inputs, resolveOpts, input, ctx } = gate;
 
-    // ---- step 3: resolve turn authority ----------------------------------
-    const resolvedAuthority = resolveTurnAuthority(ctx, resolveOpts);
-    const turnAuthority: TurnAuthority = resolvedAuthority.authority;
+  // ---- parse input shape -------------------------------------------------
+  const parsed = parseAdminCommandInput(input);
+  if (parsed.error !== undefined) {
+    const resolved = resolveTurnAuthority(ctx, resolveOpts);
+    safeAudit(inputs, {
+      ts: 0,
+      targetNode: parsed.targetNode ?? "",
+      command: parsed.command ?? "",
+      tier: "unknown",
+      params: undefined,
+      ...authorityFields(resolved),
+      requiredAuthority: "unknown",
+      decision: "rejected",
+      rejectReason: parsed.error,
+      trigger: triggerOf(ctx),
+      outcome: "rejected",
+    });
+    return errorResult(parsed.error);
+  }
 
-    // ---- step 4: policy lookup -------------------------------------------
-    const requiredAuthority: Authority = inputs.policy.required(
+  const { targetNode, command, params } = parsed;
+
+  // ---- step 1: tier classification (the registry) ------------------------
+  if (!isKnownCommand(command)) {
+    const reason = `unknown admin command "${command}"`;
+    const resolved = resolveTurnAuthority(ctx, resolveOpts);
+    safeAudit(inputs, {
+      ts: 0,
       targetNode,
-      tier,
-    );
+      command,
+      tier: "unknown",
+      params,
+      ...authorityFields(resolved),
+      requiredAuthority: "unknown",
+      decision: "rejected",
+      rejectReason: reason,
+      trigger: triggerOf(ctx),
+      outcome: "rejected",
+    });
+    return errorResult(`admin_command rejected: ${reason}`);
+  }
 
-    // ---- step 5: decide --------------------------------------------------
-    const decision: GateDecision = decide(turnAuthority, requiredAuthority);
+  // tierOf returns RiskTier because isKnownCommand is true. The `?? "read"`
+  // is unreachable defense — `tierOf` cannot return undefined here, but
+  // the type narrows that way and asserting non-null would be a lie.
+  const tier: RiskTier = tierOf(command) ?? "read";
 
-    if (decision.kind === "reject") {
-      const rec: AdminAuditRecord = {
-        ts: 0,
-        targetNode,
-        command,
-        tier,
-        params,
-        turnAuthority,
-        authoritySource: resolvedAuthority.source,
-        requiredAuthority,
-        decision: "rejected",
-        rejectReason: decision.reason,
-        trigger: triggerOf(ctx),
-        outcome: "rejected",
-      };
-      safeAudit(inputs, rec);
-      return errorResult(`admin_command rejected: ${decision.reason}`);
-    }
-
-    if (decision.kind === "confirm") {
-      // Build the preview (M7-style). A preview-builder throw is treated
-      // as a confirm-denied — the wrap won't fall through to allow.
-      let preview: string;
-      try {
-        preview = inputs.previewBuilder(name, input);
-      } catch (err) {
-        if (inputs.onError !== undefined) inputs.onError(err);
-        const reason =
-          `preview synthesis failed — ${describeError(err)}`;
-        const rec: AdminAuditRecord = {
-          ts: 0,
-          targetNode,
-          command,
-          tier,
-          params,
-          turnAuthority,
-          authoritySource: resolvedAuthority.source,
-          requiredAuthority,
-          decision: "confirm-denied",
-          rejectReason: reason,
-          trigger: triggerOf(ctx),
-          outcome: "denied",
-        };
-        safeAudit(inputs, rec);
-        return errorResult(`admin_command denied: ${reason}`);
-      }
-
-      const req: ConfirmationRequest = {
-        toolName: name,
-        input,
-        ctx,
-        preview,
-      };
-
-      let approved: boolean;
-      let approverReason: string | undefined;
-      try {
-        const result = await inputs.confirmer(req);
-        approved = result.approved;
-        approverReason = result.reason;
-      } catch (err) {
-        // Fail-closed: a confirmer throw must NEVER pass the call through.
-        if (inputs.onError !== undefined) inputs.onError(err);
-        const reason = `confirmation path failed — ${describeError(err)}`;
-        const rec: AdminAuditRecord = {
-          ts: 0,
-          targetNode,
-          command,
-          tier,
-          params,
-          turnAuthority,
-          authoritySource: resolvedAuthority.source,
-          requiredAuthority,
-          decision: "confirm-denied",
-          rejectReason: reason,
-          trigger: triggerOf(ctx),
-          outcome: "denied",
-        };
-        safeAudit(inputs, rec);
-        return errorResult(`admin_command denied: ${reason}`);
-      }
-
-      if (!approved) {
-        const reason = approverReason ?? "no reason provided";
-        const rec: AdminAuditRecord = {
-          ts: 0,
-          targetNode,
-          command,
-          tier,
-          params,
-          turnAuthority,
-          authoritySource: resolvedAuthority.source,
-          requiredAuthority,
-          decision: "confirm-denied",
-          rejectReason: reason,
-          trigger: triggerOf(ctx),
-          outcome: "denied",
-        };
-        safeAudit(inputs, rec);
-        return errorResult(`admin_command denied: ${reason}`);
-      }
-
-      // approved: dispatch the inner executor, record executed.
-      const result = await inner(name, input, ctx);
-      const rec: AdminAuditRecord = {
-        ts: 0,
-        targetNode,
-        command,
-        tier,
-        params,
-        turnAuthority,
-        authoritySource: resolvedAuthority.source,
-        requiredAuthority,
-        decision: "confirm-approved",
-        trigger: triggerOf(ctx),
-        outcome: "executed",
-        resultSummary: result.content,
-      };
-      safeAudit(inputs, rec);
-      return result;
-    }
-
-    // decision.kind === "allow"
-    const result = await inner(name, input, ctx);
-    const rec: AdminAuditRecord = {
+  // ---- step 2: target allowlist ------------------------------------------
+  if (!inputs.policy.isAllowlisted(targetNode)) {
+    const reason =
+      `target "${targetNode}" is not on the admin node allowlist ` +
+      `(home is implicit; remote nodes must be configured)`;
+    const resolved = resolveTurnAuthority(ctx, resolveOpts);
+    safeAudit(inputs, {
       ts: 0,
       targetNode,
       command,
       tier,
       params,
-      turnAuthority,
-      authoritySource: resolvedAuthority.source,
-      requiredAuthority,
-      decision: "allow",
+      ...authorityFields(resolved),
+      requiredAuthority: "never",
+      decision: "rejected",
+      rejectReason: reason,
       trigger: triggerOf(ctx),
-      outcome: "executed",
-      resultSummary: result.content,
-    };
-    safeAudit(inputs, rec);
-    return result;
-  };
-}
+      outcome: "rejected",
+    });
+    return errorResult(`admin_command rejected: ${reason}`);
+  }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+  // ---- steps 3-5: authority + policy + decide ----------------------------
+  const resolved = resolveTurnAuthority(ctx, resolveOpts);
+  const requiredAuthority = inputs.policy.required(targetNode, tier);
+  const baseRec = {
+    ts: 0 as const,
+    targetNode,
+    command,
+    tier,
+    params,
+    ...authorityFields(resolved),
+    requiredAuthority,
+    trigger: triggerOf(ctx),
+  };
+
+  return runGateDecision({
+    gate,
+    resolved,
+    baseRec,
+    errorLabel: "admin_command",
+  });
+};
 
 /**
- * Gate `join_channel` (PRD §8.4 extended). Operator authority is required;
- * autonomous turns and unauthenticated DMs reject. There is no per-node
- * policy table to consult (the action targets the home radio only and is
- * locally reversible via `delete_channel`); a single
- * `requiredAuthority: "operator"` decision drives the gate.
+ * Gate `join_channel` (PRD §8.4 extended). The home radio is the only
+ * target, so there is no target-allowlist step; everything else mirrors
+ * `admin_command`'s §8.6 pipeline:
  *
- * Every branch writes one {@link AdminAuditRecord} with `command:
- * "join_channel"`, `tier: "config"`, the resolved
- * {@link AuthoritySource}, and the outcome. The wrap never throws.
+ *  1. Resolve turn authority.
+ *  2. Pre-decide guard: an agent-supplied `index` that collides with the
+ *     resolved {@link WithAdminAuthzInputs.adminChannelIdx} would silently
+ *     overwrite the admin channel secret on the radio's NVS — locking
+ *     subsequent admin-channel posts out (decryptVerified=false on every
+ *     frame). Reject + audit before consulting policy.
+ *  3. `policy.required(homeNode, "config")` — the same config-tier
+ *     authority the operator's policy declares for `admin_command` on the
+ *     home node (default `operator+confirm` per the §8.6 conservative
+ *     home default). Operators expecting M7 confirmation on home config
+ *     get it for `join_channel` too.
+ *  4. `decide` → allow / confirm / reject; rest of flow same as
+ *     `admin_command`.
+ *
+ * Every branch writes one {@link AdminAuditRecord}. Never throws.
  */
-async function handleJoinChannel(
-  inner: ToolExecutor,
-  inputs: WithAdminAuthzInputs,
-  resolveOpts: {
-    adminChannelIdx: number | undefined;
-    operatorPubkeys: readonly string[];
-  },
-  input: unknown,
-  ctx: TurnContext,
-): Promise<ToolResult> {
+const handleJoinChannel: GatedToolHandler = async (gate) => {
+  const { inputs, resolveOpts, ctx, input } = gate;
   const resolved = resolveTurnAuthority(ctx, resolveOpts);
   const baseRec = {
     ts: 0 as const,
     targetNode: inputs.homeNodeName,
-    command: "join_channel" as const,
+    command: TOOL_NAMES.JOIN_CHANNEL,
     tier: "config" as const,
-    turnAuthority: resolved.authority,
-    authoritySource: resolved.source,
-    requiredAuthority: "operator" as const,
+    ...authorityFields(resolved),
+    requiredAuthority: inputs.policy.required(inputs.homeNodeName, "config"),
     trigger: triggerOf(ctx),
   };
 
-  if (resolved.authority !== "operator") {
+  // Pre-decide: reject any request to overwrite the admin channel slot.
+  // The check runs before policy/decide so the audit reason names the
+  // structural violation rather than a generic policy reject.
+  const idx = readNumberProp(input, "index");
+  if (
+    idx !== undefined &&
+    inputs.adminChannelIdx !== undefined &&
+    idx === inputs.adminChannelIdx
+  ) {
     const reason =
-      "join_channel requires operator authority — either a verified " +
-      "admin-channel post or a DM from an allowlisted operator";
+      `join_channel rejected: cannot overwrite the admin channel slot ` +
+      `(index=${idx}) — operators would lose admin-channel authority`;
     safeAudit(inputs, {
       ...baseRec,
       decision: "rejected",
       rejectReason: reason,
       outcome: "rejected",
     });
-    return errorResult(`join_channel rejected: ${reason}`);
+    return errorResult(reason);
   }
 
-  const result = await inner(TOOL_NAMES.JOIN_CHANNEL, input, ctx);
+  return runGateDecision({
+    gate,
+    resolved,
+    baseRec,
+    errorLabel: "join_channel",
+  });
+};
+
+/** Operator-gated tools. Add a new entry to gate a new tool — no switch edit. */
+const GATED_TOOL_HANDLERS: ReadonlyMap<string, GatedToolHandler> = new Map([
+  [TOOL_NAMES.ADMIN_COMMAND, handleAdminCommand],
+  [TOOL_NAMES.JOIN_CHANNEL, handleJoinChannel],
+]);
+
+// ---------------------------------------------------------------------------
+// Shared gate primitives — decide → confirm → dispatch → audit, parameterized
+// so each handler reuses the same flow without duplicating the M7 confirm or
+// the post-dispatch outcome derivation.
+// ---------------------------------------------------------------------------
+
+/**
+ * Fields every audit record needs from the resolved turn authority — kept
+ * in one helper so a new field (e.g. `matchedPubkey` on the §8.4 extended
+ * operator-DM path) lands once and propagates to every record site.
+ */
+function authorityFields(resolved: ResolvedAuthority): {
+  turnAuthority: TurnAuthority;
+  authoritySource: ResolvedAuthority["source"];
+  matchedPubkey?: string;
+} {
+  return resolved.matchedPubkey === undefined
+    ? { turnAuthority: resolved.authority, authoritySource: resolved.source }
+    : {
+        turnAuthority: resolved.authority,
+        authoritySource: resolved.source,
+        matchedPubkey: resolved.matchedPubkey,
+      };
+}
+
+/**
+ * Per-handler fields shared across allow / confirm / reject branches. Each
+ * handler builds this once and spreads it into whichever record literal
+ * the branch needs. `outcome` / `decision` / `resultSummary` / `rejectReason`
+ * are filled by the branch.
+ */
+type BaseRec = Omit<
+  AdminAuditRecord,
+  "outcome" | "decision" | "resultSummary" | "rejectReason"
+>;
+
+interface RunGateDecisionInputs {
+  gate: GateCtx;
+  resolved: ResolvedAuthority;
+  baseRec: BaseRec;
+  errorLabel: string;
+}
+
+/**
+ * The shared decide → (confirm) → dispatch → audit flow. Called by every
+ * gated-tool handler once it has resolved `requiredAuthority` and built
+ * the per-handler `baseRec`.
+ *
+ * - On `reject` ⇒ audit + return error.
+ * - On `confirm` ⇒ build preview, await confirmer, then either deny
+ *   (audit + error) or fall through to dispatch.
+ * - On `allow` (or confirm-approved) ⇒ dispatch inner, derive outcome
+ *   from `result.content` (the M3 facade error-shapes transport failures
+ *   with an `"error:"` prefix; the audit distinguishes those from a
+ *   real success), audit, return.
+ *
+ * Never throws.
+ */
+async function runGateDecision(
+  args: RunGateDecisionInputs,
+): Promise<ToolResult> {
+  const { gate, resolved, baseRec, errorLabel } = args;
+  const { inner, inputs, name, input, ctx } = gate;
+  const requiredAuthority = baseRec.requiredAuthority;
+  if (requiredAuthority === "unknown") {
+    // The handler should never reach runGateDecision with "unknown" —
+    // unknown-command paths audit + return at the per-handler level. Guard
+    // explicitly so the type narrows and a future regression surfaces.
+    safeAudit(inputs, {
+      ...baseRec,
+      decision: "rejected",
+      rejectReason: "internal: requiredAuthority unresolved",
+      outcome: "rejected",
+    });
+    return errorResult(`${errorLabel} rejected: internal policy resolution`);
+  }
+  const decision: GateDecision = decide(resolved.authority, requiredAuthority);
+
+  if (decision.kind === "reject") {
+    safeAudit(inputs, {
+      ...baseRec,
+      decision: "rejected",
+      rejectReason: decision.reason,
+      outcome: "rejected",
+    });
+    return errorResult(`${errorLabel} rejected: ${decision.reason}`);
+  }
+
+  if (decision.kind === "confirm") {
+    let preview: string;
+    try {
+      preview = inputs.previewBuilder(name, input);
+    } catch (err) {
+      if (inputs.onError !== undefined) inputs.onError(err);
+      const reason = `preview synthesis failed — ${describeError(err)}`;
+      safeAudit(inputs, {
+        ...baseRec,
+        decision: "confirm-denied",
+        rejectReason: reason,
+        outcome: "denied",
+      });
+      return errorResult(`${errorLabel} denied: ${reason}`);
+    }
+
+    const req: ConfirmationRequest = { toolName: name, input, ctx, preview };
+    let approved: boolean;
+    let approverReason: string | undefined;
+    try {
+      const result = await inputs.confirmer(req);
+      approved = result.approved;
+      approverReason = result.reason;
+    } catch (err) {
+      // Fail-closed: a confirmer throw must NEVER pass the call through.
+      if (inputs.onError !== undefined) inputs.onError(err);
+      const reason = `confirmation path failed — ${describeError(err)}`;
+      safeAudit(inputs, {
+        ...baseRec,
+        decision: "confirm-denied",
+        rejectReason: reason,
+        outcome: "denied",
+      });
+      return errorResult(`${errorLabel} denied: ${reason}`);
+    }
+
+    if (!approved) {
+      const reason = approverReason ?? "no reason provided";
+      safeAudit(inputs, {
+        ...baseRec,
+        decision: "confirm-denied",
+        rejectReason: reason,
+        outcome: "denied",
+      });
+      return errorResult(`${errorLabel} denied: ${reason}`);
+    }
+
+    // approved: dispatch and audit.
+    return dispatchAndAudit({
+      inner,
+      inputs,
+      name,
+      input,
+      ctx,
+      baseRec,
+      gateDecision: "confirm-approved",
+    });
+  }
+
+  // decision.kind === "allow"
+  return dispatchAndAudit({
+    inner,
+    inputs,
+    name,
+    input,
+    ctx,
+    baseRec,
+    gateDecision: "allow",
+  });
+}
+
+interface DispatchAndAuditInputs {
+  inner: ToolExecutor;
+  inputs: WithAdminAuthzInputs;
+  name: string;
+  input: unknown;
+  ctx: TurnContext;
+  baseRec: BaseRec;
+  gateDecision: "allow" | "confirm-approved";
+}
+
+/**
+ * Run the inner executor and audit the outcome. Distinguishes a real
+ * success (`outcome: "executed"`) from a transport-failure that the M3
+ * facade error-shaped (`outcome: "error"`) so an operator grepping audit
+ * lines for executed actions doesn't conflate the two.
+ */
+async function dispatchAndAudit(
+  args: DispatchAndAuditInputs,
+): Promise<ToolResult> {
+  const { inner, inputs, name, input, ctx, baseRec, gateDecision } = args;
+  const result = await inner(name, input, ctx);
+  const outcome: "executed" | "error" = result.content.startsWith("error:")
+    ? "error"
+    : "executed";
   safeAudit(inputs, {
     ...baseRec,
-    decision: "allow",
-    outcome: "executed",
+    decision: gateDecision,
+    outcome,
     resultSummary: result.content,
   });
   return result;
+}
+
+/**
+ * Pull a numeric prop off an input object without parsing the whole shape
+ * — used by `handleJoinChannel` to read `index` early (before policy)
+ * for the admin-slot-overwrite guard. The full input parser runs in the
+ * M3 facade (`parseJoinChannelInput`) and re-validates.
+ */
+function readNumberProp(input: unknown, key: string): number | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+  const v = (input as Record<string, unknown>)[key];
+  return typeof v === "number" ? v : undefined;
 }
 
 /** Parsed `admin_command` input + a one-line error string on a bad shape. */

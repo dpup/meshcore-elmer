@@ -104,17 +104,26 @@ device call.
 
 ### 4.2 Gate
 
-`withAdminAuthz` intercepts `join_channel` and routes through a dedicated
-helper (`handleJoinChannel`). Tier is hardcoded `"config"`; required
-authority is hardcoded `"operator"` (no per-node policy lookup — the action
-targets the home radio only and is locally reversible via `delete_channel`).
+`withAdminAuthz` dispatches each operator-gated tool through its registry
+entry in `GATED_TOOL_HANDLERS` (admin_command, join_channel — Phase-2
+set_node_password); each handler runs the same shared `runGateDecision`
+pipeline (`decide` → optional Confirmer → dispatch → audit). The
+`handleJoinChannel` entry:
 
-Decisions:
-
-- `resolved.authority === "operator"` → execute, audit `decision:"allow"`,
-  `outcome:"executed"`, with `resultSummary` from the device.
-- Otherwise → error-shaped `ToolResult`, audit `decision:"rejected"`,
-  `outcome:"rejected"`, with `rejectReason` explaining why.
+1. **Resolves turn authority** (`resolveTurnAuthority`).
+2. **Pre-decide guard**: rejects any `index === adminChannelIdx` before
+   policy lookup so a malformed (or hostile) operator DM cannot overwrite
+   the admin channel slot and lock the bridge out of admin authority.
+3. **Consults the per-node policy** for `(homeNode, "config")` — the
+   same path `admin_command` uses for config-tier home actions. With the
+   §8.6 conservative home default (`config: operator+confirm`), an
+   operator's `join_channel` request flows through the M7 confirmer
+   before any device write, matching what a config-tier `admin_command`
+   on the home node would do.
+4. **Dispatches** via the shared pipeline. The post-dispatch audit
+   distinguishes `outcome: "executed"` (`meshcore-mcp.set_channel`
+   returned a non-error reply) from `outcome: "error"` (the M3 facade
+   error-shaped a transport failure with an `"error:"` prefix).
 
 Never throws.
 
@@ -123,12 +132,29 @@ Never throws.
 `AdminAuditRecord` gains:
 
 ```ts
-authoritySource: "admin-channel" | "operator-dm" | "autonomous" | undefined;
+authoritySource:
+  | "admin-channel"
+  | "operator-dm"
+  | "autonomous"
+  | "bootstrap"   // src/index.ts auto-create admin-channel path (§4.7)
+  | undefined;
+matchedPubkey?: string;  // set on operator-dm only — which allowlist entry matched
+outcome:
+  | "executed"   // gate allowed, inner returned non-error
+  | "error"      // gate allowed, inner returned `"error:"`-shaped ToolResult
+  | "rejected"   // gate rejected; inner never ran
+  | "denied";    // Confirmer/preview rejected; inner never ran
 ```
 
-`undefined` for rejection paths where no authority was granted. Every
-existing record path (six in `withAdminAuthz` plus the new
-`handleJoinChannel` paths) writes it.
+`matchedPubkey` closes the accountability gap a stolen-operator-key
+incident response would otherwise hit — the bidirectional prefix match
+is one-to-many in principle, and without this field the audit cannot
+distinguish operator-Alice from operator-Bob. The `outcome: "error"`
+state distinguishes dispatched-and-completed from dispatched-and-failed
+so an operator grepping `outcome:"executed"` is not conflating the two.
+
+`authoritySource: undefined` on rejection paths where no authority was
+granted. Every existing record path writes it.
 
 ### 4.4 Prompt language
 
@@ -158,13 +184,29 @@ defines authority, not traffic.)
 
 ```
 createTools(...).executor              ← M3 facade (8 tools incl. join_channel)
-  → withAdminAuthz({ adminChannelIdx, operatorPubkeys, … })   ← gates admin_command + join_channel
+  → withAdminAuthz({ adminChannelIdx, operatorPubkeys, … })   ← gates via GATED_TOOL_HANDLERS registry
     → createCoalescer({ executor: guarded, … })               ← M5 channel-budget refractory
 ```
 
-Wraps are orthogonal: each intercepts only its own tool names and passes
-everything else through. `set_node_password` slots into `withAdminAuthz`
-the same way in Phase 2.
+`withAdminAuthz` now dispatches via a `GATED_TOOL_HANDLERS:
+Map<ToolName, GatedToolHandler>` rather than a hardcoded if/else over
+tool names. Adding a new operator-gated tool means writing one handler
+and adding one entry to the registry — `set_node_password` lands the
+same way in Phase 2.
+
+### 4.7 Admin-channel bootstrap convergence
+
+The startup auto-create path (`ELMER_AUTO_CREATE_ADMIN_CHANNEL`) and the
+runtime `join_channel` tool both write the same device-layer
+`meshcore-mcp.set_channel`. Both now emit one
+`meshcore-elmer-audit:` record per slot mutation, so observers see
+every channel-slot write on the same stream regardless of provenance.
+Boot-time writes carry `authoritySource: "bootstrap"` and
+`trigger.kind: "bootstrap"` — there is no operator turn behind them.
+
+The runtime path's `index === adminChannelIdx` guard (§4.2 step 2)
+means the only way the admin channel slot is ever overwritten is
+through the bootstrap path with explicit configuration.
 
 ---
 

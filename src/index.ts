@@ -53,7 +53,7 @@ import type { ToolResult, TurnOutcome } from "./agent/session.js";
 import { SYSTEM_PROMPT } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
 import { createAudit } from "./admin/audit.js";
-import type { AdminAuditRecord } from "./admin/audit.js";
+import type { AdminAudit, AdminAuditRecord } from "./admin/audit.js";
 import { withAdminAuthz } from "./admin/index.js";
 import { createAdminPolicy } from "./admin/policy.js";
 import {
@@ -228,6 +228,92 @@ function logError(message: string, err: unknown): void {
   process.stderr.write(`meshcore-elmer: ${message}: ${detail}\n`);
 }
 
+/**
+ * Provision the admin channel at boot — the same device-layer
+ * `set_channel` write that the runtime `join_channel` tool drives,
+ * lifted to a single helper so both paths emit one
+ * `meshcore-elmer-audit:` record per slot mutation.
+ *
+ * Audit shape for the boot path: `authoritySource: "bootstrap"` +
+ * `trigger.kind: "bootstrap"` so observers grepping the audit stream
+ * can distinguish "the bridge created the slot at startup" from "an
+ * operator created the slot at runtime" — same event class, different
+ * provenance.
+ *
+ * Returns the new channelIdx on success, or `undefined` on a
+ * `meshcore-mcp` throw (the caller has already logged the failure;
+ * fail-closed semantics apply — operator authority remains ungranted).
+ */
+async function provisionAdminChannelAtBoot(args: {
+  mcp: MeshcoreMcpClient;
+  name: string;
+  secret: string | undefined;
+  audit: AdminAudit;
+  homeNodeName: string;
+}): Promise<number | undefined> {
+  const { mcp, name, secret, audit, homeNodeName } = args;
+  try {
+    const created = await mcp.setChannel({ name, secret });
+    logInfo(
+      `admin channel "${created.name}" created at channelIdx=${created.index}`,
+    );
+    // One-off banner line — high-signal, easy to grep, the only place
+    // the key ever shows up in the log. Operator copies this into
+    // their phone/companion device to actually join the channel.
+    if (secret === undefined) {
+      process.stderr.write(
+        `meshcore-elmer-admin-channel-secret: name="${created.name}" channelIdx=${created.index} secret=${created.secret}\n`,
+      );
+      logInfo(
+        `*** copy the secret above into your companion device(s) to join "${created.name}" ***`,
+      );
+    } else {
+      logInfo(
+        `admin channel secret was supplied via ELMER_ADMIN_CHANNEL_SECRET (not re-logged)`,
+      );
+    }
+    // Audit: same shape as a runtime join_channel allow record, but with
+    // authoritySource/trigger flagged "bootstrap" so observers know this
+    // was system-initiated. createAudit will default-deny redact
+    // resultSummary on bridge-side tools, so the channel secret in the
+    // device reply never reaches the audit stream.
+    audit.record({
+      ts: 0,
+      targetNode: homeNodeName,
+      command: "join_channel",
+      tier: "config",
+      turnAuthority: undefined,
+      authoritySource: "bootstrap",
+      requiredAuthority: "operator",
+      decision: "allow",
+      trigger: { kind: "bootstrap" },
+      outcome: "executed",
+      resultSummary: `joined channel index=${created.index} name=${JSON.stringify(created.name)}`,
+    });
+    return created.index;
+  } catch (err) {
+    logError(
+      `failed to auto-create admin channel "${name}" — ` +
+        `operator authority will NEVER be granted (fail-closed)`,
+      err,
+    );
+    audit.record({
+      ts: 0,
+      targetNode: homeNodeName,
+      command: "join_channel",
+      tier: "config",
+      turnAuthority: undefined,
+      authoritySource: "bootstrap",
+      requiredAuthority: "operator",
+      decision: "allow",
+      trigger: { kind: "bootstrap" },
+      outcome: "error",
+      resultSummary: `error: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    return undefined;
+  }
+}
+
 /** The handle returned by {@link main} — exposed for graceful shutdown. */
 export interface BootHandles {
   /** The connected device-layer MCP client. */
@@ -291,6 +377,21 @@ export async function main(): Promise<BootHandles> {
   logInfo("reading home node identity for M8 admin gating");
   const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
 
+  // M8: durable audit sink — one JSON line per record to **stderr** (stdout
+  // is owned by the MCP subprocess). PRD §8.7: "Every admin tool invocation
+  // produces a durable audit record … rejections are logged too."
+  //
+  // Constructed before the auto-create admin-channel call below so the
+  // bootstrap channel-slot write produces an audit record on the same
+  // stream as runtime `join_channel` calls — observers see every
+  // channel-slot mutation uniformly, regardless of provenance.
+  const audit = createAudit({
+    sink: (rec: AdminAuditRecord) => {
+      process.stderr.write(`meshcore-elmer-audit: ${JSON.stringify(rec)}\n`);
+    },
+    clock,
+  });
+
   // M8: resolve the configured admin channel to a numeric channelIdx by
   // reading `meshcore://channels` once at startup (PRD §8.7). The
   // configured value (`config.adminChannel`) is either a channel **name**
@@ -313,37 +414,13 @@ export async function main(): Promise<BootHandles> {
       // literal refers to an existing slot, so we never "create by index".
       const isNameRef = !config.adminChannel.startsWith("#");
       if (config.autoCreateAdminChannel && isNameRef) {
-        try {
-          const created = await mcp.setChannel({
-            name: config.adminChannel,
-            secret: config.adminChannelSecret,
-          });
-          adminChannelIdx = created.index;
-          logInfo(
-            `admin channel "${created.name}" created at channelIdx=${created.index}`,
-          );
-          // One-off banner line — high-signal, easy to grep, the only place
-          // the key ever shows up in the log. Operator copies this into
-          // their phone/companion device to actually join the channel.
-          if (config.adminChannelSecret === undefined) {
-            process.stderr.write(
-              `meshcore-elmer-admin-channel-secret: name="${created.name}" channelIdx=${created.index} secret=${created.secret}\n`,
-            );
-            logInfo(
-              `*** copy the secret above into your companion device(s) to join "${created.name}" ***`,
-            );
-          } else {
-            logInfo(
-              `admin channel secret was supplied via ELMER_ADMIN_CHANNEL_SECRET (not re-logged)`,
-            );
-          }
-        } catch (err) {
-          logError(
-            `failed to auto-create admin channel "${config.adminChannel}" — ` +
-              `operator authority will NEVER be granted (fail-closed)`,
-            err,
-          );
-        }
+        adminChannelIdx = await provisionAdminChannelAtBoot({
+          mcp,
+          name: config.adminChannel,
+          secret: config.adminChannelSecret,
+          audit,
+          homeNodeName,
+        });
       } else {
         logInfo(
           `operator authority will NEVER be granted (fail-closed). ` +
@@ -371,16 +448,6 @@ export async function main(): Promise<BootHandles> {
   const adminPolicy = createAdminPolicy({
     config: config.adminPolicy,
     homeNodeName,
-  });
-
-  // M8: durable audit sink — one JSON line per record to **stderr** (stdout
-  // is owned by the MCP subprocess). PRD §8.7: "Every admin tool invocation
-  // produces a durable audit record … rejections are logged too."
-  const audit = createAudit({
-    sink: (rec: AdminAuditRecord) => {
-      process.stderr.write(`meshcore-elmer-audit: ${JSON.stringify(rec)}\n`);
-    },
-    clock,
   });
 
   // M8: compose the admin authorization wrap around the M3 facade executor

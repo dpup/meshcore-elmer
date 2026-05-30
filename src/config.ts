@@ -418,6 +418,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
  * characters (one byte is too permissive — 6 bytes / 12 hex is the floor
  * for accidental-collision resistance). Absent or empty ⇒ `[]` (DM path
  * closed; admin-channel-only model).
+ *
+ * Entries are **normalized once here** (lowercased, trimmed, deduped) so
+ * the per-turn prefix matcher (`src/admin/authz.ts::matchesOperatorPubkey`)
+ * compares already-canonical strings — no per-call allocation, and
+ * `["AABB…", "aabb…"]` is one operator, not two.
  */
 function parseOperatorPubkeys(raw: string | undefined): readonly string[] {
   if (raw === undefined) return [];
@@ -435,6 +440,7 @@ function parseOperatorPubkeys(raw: string | undefined): readonly string[] {
       "ELMER_OPERATOR_PUBKEYS must be a JSON array of hex public keys.",
     );
   }
+  const seen = new Set<string>();
   const out: string[] = [];
   for (const entry of parsed) {
     if (typeof entry !== "string") {
@@ -443,14 +449,16 @@ function parseOperatorPubkeys(raw: string | undefined): readonly string[] {
           "(operators' MeshCore companion-node public keys).",
       );
     }
-    const trimmed = entry.trim();
-    if (!/^[0-9a-f]{12,}$/i.test(trimmed)) {
+    const normalized = entry.trim().toLowerCase();
+    if (!/^[0-9a-f]{12,}$/.test(normalized)) {
       throw new ConfigError(
         `ELMER_OPERATOR_PUBKEYS entry "${entry}" is not a valid hex public key ` +
           "— must be 12 or more hex characters (a 6-byte prefix is the floor).",
       );
     }
-    out.push(trimmed);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
   }
   return out;
 }

@@ -744,17 +744,24 @@ describe("M8 headline acceptance — full stack over the sim", () => {
     expect(cliTexts.some((t) => t === "reboot")).toBe(true);
     expect(cliTexts.some((t) => t.startsWith("set radio"))).toBe(true);
 
-    // Audit log contains a record for the reboot with the expected fields.
-    const rebootAuditRecords = r.audit.filter(
-      (a) => a.command === "reboot" && a.outcome === "executed",
+    // Audit log contains a record for the reboot dispatch. We assert on
+    // `decision: "allow"` (the gate allowed the call) rather than
+    // `outcome: "executed"`: the sim's rocky-ridge intentionally does not
+    // reply to admin CLI within the 15s timeout, so the M3 facade returns
+    // an `"error:"`-shaped ToolResult and the audit records
+    // `outcome: "error"`. That distinction — allowed-and-dispatched
+    // vs. allowed-dispatched-and-completed — is exactly what the audit's
+    // executed/error split exists to record (PR review finding #4).
+    const rebootAllowRecords = r.audit.filter(
+      (a) => a.command === "reboot" && a.decision === "allow",
     );
-    expect(rebootAuditRecords).toHaveLength(1);
-    expect(rebootAuditRecords[0]).toMatchObject({
+    expect(rebootAllowRecords).toHaveLength(1);
+    expect(rebootAllowRecords[0]).toMatchObject({
       command: "reboot",
       tier: "destructive",
       turnAuthority: "operator",
       decision: "allow",
-      outcome: "executed",
+      outcome: "error",
     });
 
     // -----------------------------------------------------------------
@@ -815,10 +822,17 @@ describe("M8 headline acceptance — full stack over the sim", () => {
 
     // -----------------------------------------------------------------
     // Sub-scenario 8: set-radio (config) on admin channel under
-    // operator+confirm policy → confirmer asked + executed + audit.
+    // operator+confirm policy → confirmer asked + dispatched + audit.
+    // Same `outcome: "error"` caveat as the reboot sub-scenario: the sim's
+    // rocky-ridge intentionally times out CLI replies, so the audit
+    // distinguishes "the gate approved + dispatched" (decision:
+    // confirm-approved) from "the device-layer reply succeeded"
+    // (outcome). What matters here is that the confirmer-gated config
+    // change was approved + dispatched; the device's CLI reply timeout
+    // produces `outcome: "error"`.
     // -----------------------------------------------------------------
     const setRadioAudits = r.audit.filter(
-      (a) => a.command === "set-radio" && a.outcome === "executed",
+      (a) => a.command === "set-radio" && a.decision === "confirm-approved",
     );
     expect(setRadioAudits).toHaveLength(1);
     expect(setRadioAudits[0]).toMatchObject({
@@ -827,7 +841,7 @@ describe("M8 headline acceptance — full stack over the sim", () => {
       turnAuthority: "operator",
       requiredAuthority: "operator+confirm",
       decision: "confirm-approved",
-      outcome: "executed",
+      outcome: "error",
     });
     // The sim observed the CLI `set radio ...` against rocky-ridge.
     expect(cliTexts.some((t) => t.startsWith("set radio"))).toBe(true);

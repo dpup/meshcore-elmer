@@ -82,6 +82,7 @@ export async function ensureAgent(
     // agent version via `beta.agents.versions.create` when the fingerprint
     // diverges from the retrieved agent. See the drift caveat above.
     const existing = await client.beta.agents.retrieve(inputs.agentId);
+    warnOnToolDrift(existing, inputs.tools);
     return existing.id;
   }
   const created = await client.beta.agents.create({
@@ -102,6 +103,55 @@ export async function ensureAgent(
     `meshcore-elmer: created agent ${created.id} — persist as ELMER_AGENT_ID\n`,
   );
   return created.id;
+}
+
+/**
+ * Compare the retrieved agent's server-side tool registry against the
+ * bridge's current `CustomToolDef[]` and log one stderr warning when the
+ * name sets differ (drift caveat above, made loud).
+ *
+ * The retrieved-agent shape varies across SDK versions — we walk it
+ * defensively and pull only `name` strings off the `tools` array. A
+ * missing/unshaped `tools` field is treated as "no comparison possible"
+ * and silently skipped rather than warning falsely.
+ *
+ * Note: this is **informational, not fail-closed**. The operator may have
+ * intentionally pinned an older agent to preserve session memory; we say
+ * what we see and let them decide. Unset `ELMER_AGENT_ID` (and clear the
+ * state file's `agentId`) to mint fresh.
+ */
+function warnOnToolDrift(
+  existingAgent: unknown,
+  localTools: CustomToolDef[],
+): void {
+  const remoteToolsRaw = (existingAgent as { tools?: unknown }).tools;
+  if (!Array.isArray(remoteToolsRaw)) return;
+  const remoteNames = new Set<string>();
+  for (const t of remoteToolsRaw) {
+    if (
+      t !== null &&
+      typeof t === "object" &&
+      typeof (t as { name?: unknown }).name === "string"
+    ) {
+      remoteNames.add((t as { name: string }).name);
+    }
+  }
+  if (remoteNames.size === 0) return;
+  const localNames = new Set(localTools.map((t) => t.name));
+  const missingOnAgent: string[] = [];
+  const extraOnAgent: string[] = [];
+  for (const n of localNames) if (!remoteNames.has(n)) missingOnAgent.push(n);
+  for (const n of remoteNames) if (!localNames.has(n)) extraOnAgent.push(n);
+  if (missingOnAgent.length === 0 && extraOnAgent.length === 0) return;
+  const agentId = (existingAgent as { id?: unknown }).id;
+  const idLabel = typeof agentId === "string" ? agentId : "(unknown)";
+  process.stderr.write(
+    `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build. ` +
+      `missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}; ` +
+      `extra on agent: ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}. ` +
+      `Unset ELMER_AGENT_ID (and clear .elmer-state.json's agentId) to mint a fresh agent — ` +
+      `the old session's network memory will be lost.\n`,
+  );
 }
 
 /**

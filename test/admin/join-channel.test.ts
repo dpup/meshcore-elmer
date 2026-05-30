@@ -100,7 +100,10 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     }
   });
 
-  it("EXECUTES on a verified operator DM and records authoritySource='operator-dm'", async () => {
+  it("EXECUTES on a verified operator DM, records matchedPubkey + authoritySource='operator-dm'", async () => {
+    // policy.config = {} → home node config tier uses CONSERVATIVE_HOME_DEFAULT:
+    // `config: operator+confirm`. The LoggingPermissiveConfirmer always
+    // approves, so the gate flows confirm → confirm-approved → dispatch.
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = {
       kind: "contact",
@@ -127,7 +130,9 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
       tier: "config",
       turnAuthority: "operator",
       authoritySource: "operator-dm",
-      decision: "allow",
+      matchedPubkey: OPERATOR_KEY,
+      requiredAuthority: "operator+confirm",
+      decision: "confirm-approved",
       outcome: "executed",
     });
   });
@@ -149,9 +154,43 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
       authoritySource: "admin-channel",
-      decision: "allow",
+      decision: "confirm-approved",
       outcome: "executed",
     });
+  });
+
+  it("REJECTS overwriting the admin channel slot (operator-DM with index=adminChannelIdx)", async () => {
+    wired = await wireProductionStack([OPERATOR_KEY]);
+    const ctx: TurnContext = {
+      kind: "contact",
+      contactKey: OPERATOR_KEY,
+      decryptVerified: true,
+    };
+    const result = await wired.guardedExecutor(
+      "join_channel",
+      {
+        name: "EVIL",
+        secret: SECRET_VALID,
+        index: ADMIN_CHANNEL_IDX,
+      },
+      ctx,
+    );
+    expect(result.content).toMatch(
+      /cannot overwrite the admin channel slot/,
+    );
+    const setCh = wired.harness.sim.commandLog.filter(
+      (c) => c.method === "addChannel" || c.method === "setChannel",
+    );
+    expect(setCh).toHaveLength(0);
+    expect(wired.audit).toHaveLength(1);
+    expect(wired.audit[0]).toMatchObject({
+      command: "join_channel",
+      decision: "rejected",
+      outcome: "rejected",
+    });
+    expect(wired.audit[0]?.rejectReason).toMatch(
+      /admin channel slot/i,
+    );
   });
 
   it("REJECTS a DM from a non-allowlisted contact (audit shows no authority)", async () => {

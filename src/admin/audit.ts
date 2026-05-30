@@ -21,6 +21,13 @@
  *   with the same marker (the reply for a secret command may echo the value
  *   back; PRD §8.5).
  *
+ * The redaction is **default-deny**: a command not in {@link ADMIN_COMMANDS}
+ * (e.g. the bridge-side `join_channel` tool, which carries a 32-hex
+ * channel secret in its `params`) has no registry entry to consult, so the
+ * sink treats `def === undefined` the same as `def.secret === true` — the
+ * safe direction when the alternative is leaking a credential to stderr.
+ * Known-safe bridge tools may opt out via {@link KNOWN_NON_SECRET_COMMANDS}.
+ *
  * This is the **only** place secret redaction happens in M8. The sink
  * receives an already-redacted record; the production stderr sink and the
  * test in-memory sink both see the same redacted view.
@@ -51,10 +58,14 @@ import type { AuthoritySource, TurnAuthority } from "./authz.js";
  * (PRD §8.7 — "the triggering channel"). Only the fields the §8 gate keys
  * on are retained, so the log scrubs nothing load-bearing while staying
  * compact.
+ *
+ * `"bootstrap"` is the special system-initiated kind: the bridge writes
+ * a channel slot at startup (admin-channel auto-create) before any turn
+ * exists. There is no triggering frame and no operator.
  */
 export interface AuditTrigger {
-  /** The {@link TurnContext.kind} that opened the turn. */
-  kind: "channel" | "contact" | "autonomous";
+  /** The {@link TurnContext.kind} that opened the turn, or `"bootstrap"`. */
+  kind: "channel" | "contact" | "autonomous" | "bootstrap";
   /** Present for `kind === "channel"`. */
   channelIdx?: number;
   /** Present for `kind === "contact"`. */
@@ -100,6 +111,14 @@ export interface AdminAuditRecord {
    */
   authoritySource: AuthoritySource;
   /**
+   * For `authoritySource === "operator-dm"` only: the normalized allowlist
+   * entry whose prefix matched the sender's `contactKey`. Captured so the
+   * §8.7 audit can name *which* operator authorized the action — without
+   * this, a stolen-key incident response can't grep the log to ask "what
+   * did operator-Alice do?". Absent on every other path.
+   */
+  matchedPubkey?: string;
+  /**
    * The §8.6 required-authority value the policy returned, or `"unknown"`
    * for an unknown command (where the policy was not consulted).
    */
@@ -119,8 +138,22 @@ export interface AdminAuditRecord {
    * it through without reshaping the audit format.
    */
   agentReason?: string;
-  /** What actually happened. */
-  outcome: "executed" | "rejected" | "denied";
+  /**
+   * What actually happened.
+   *
+   * - `"executed"` — the gate allowed the call AND the inner executor
+   *   returned a non-error {@link ToolResult}.
+   * - `"error"` — the gate allowed the call but the inner executor's
+   *   {@link ToolResult.content} began with `"error:"` (e.g. the M3 facade
+   *   caught a transport throw from `meshcore-mcp`). The audit log
+   *   distinguishes "the bridge dispatched and the device acted" from
+   *   "the bridge dispatched and the device call failed" so operators
+   *   grepping `outcome:"executed"` don't conflate successes with failures.
+   * - `"rejected"` — the gate rejected the call; inner never ran.
+   * - `"denied"` — the §4.3 confirmer (or preview builder) refused;
+   *   inner never ran.
+   */
+  outcome: "executed" | "error" | "rejected" | "denied";
   /**
    * A compact summary of the executor's reply (the M3 `summarizeAdminResult`
    * output, typically). **Redacted** for secret commands (see module
@@ -152,25 +185,51 @@ export interface CreateAuditInputs {
 const REDACTED = "[redacted: secret command]";
 
 /**
+ * Bridge-side commands the audit knows are safe to log unredacted — i.e.
+ * commands whose `params` and `resultSummary` carry no credential. These
+ * are the bridge's own facade tools that the gate intercepts (currently
+ * just `admin_command` itself — which delegates secret-ness to the
+ * `ADMIN_COMMANDS` registry via its `command` field — and the
+ * `"unknown"`/empty-string command names produced by the reject paths).
+ *
+ * Default-deny: any name not in this set AND not in `ADMIN_COMMANDS` has
+ * its `params` / `resultSummary` redacted. The list is short and
+ * explicit so adding a new bridge-side tool requires an audit decision.
+ */
+const KNOWN_NON_SECRET_COMMANDS: ReadonlySet<string> = new Set([
+  "admin_command",
+  "",
+]);
+
+/**
  * Build an {@link AdminAudit}. The returned object:
  *
  * 1. Stamps the record's `ts` from `inputs.clock.now()` (never wall-clock).
- * 2. If `ADMIN_COMMANDS[command]?.secret === true`, replaces `params` and
- *    `resultSummary` with {@link REDACTED} on the record before it reaches
- *    the sink. The original record the caller passed in is not mutated;
- *    a redacted shallow copy is forwarded.
- * 3. Calls `inputs.sink(redacted)`. Sink throws propagate so a misconfigured
+ * 2. Decides whether the record's `command` is secret-bearing:
+ *    - `ADMIN_COMMANDS[command]?.secret === true` ⇒ secret.
+ *    - `command` not in `ADMIN_COMMANDS` AND not in
+ *      {@link KNOWN_NON_SECRET_COMMANDS} ⇒ secret (default-deny: a bridge-
+ *      side tool not on the opt-out list is assumed to carry credentials
+ *      until proven otherwise; see module docstring).
+ *    - everything else ⇒ not secret.
+ * 3. If secret, replaces `params` and `resultSummary` with {@link REDACTED}
+ *    on the record before it reaches the sink. The original record the
+ *    caller passed in is not mutated; a redacted shallow copy is forwarded.
+ * 4. Calls `inputs.sink(redacted)`. Sink throws propagate so a misconfigured
  *    log destination fails loudly rather than swallowing the record.
  *
- * The redaction is keyed on `command`, not on a per-call "did we see a
- * secret?" sniff — the registry is the single source of truth (PRD §8.5)
- * and a future secret-bearing command opt-in is automatic.
+ * The registry is the single source of truth for `meshcore-mcp`'s commands
+ * (PRD §8.5); the opt-out list above is the single source of truth for
+ * bridge-side ones.
  */
 export function createAudit(inputs: CreateAuditInputs): AdminAudit {
   return {
     record(rec: AdminAuditRecord): void {
       const def = ADMIN_COMMANDS[rec.command];
-      const isSecret = def?.secret === true;
+      const isSecret =
+        def === undefined
+          ? !KNOWN_NON_SECRET_COMMANDS.has(rec.command)
+          : def.secret === true;
       const redacted: AdminAuditRecord = {
         ...rec,
         ts: inputs.clock.now(),

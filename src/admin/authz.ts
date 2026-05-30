@@ -60,21 +60,47 @@ export type TurnAuthority = "operator" | "autonomous" | undefined;
  * How a `"operator"` authority was granted — surfaced into the audit
  * record so the audit answers not just "who got authority?" but "via which
  * path?". `undefined` when there is no authority on the turn.
+ *
+ * `"bootstrap"` is the special system-initiated source: at startup the
+ * bridge may write a channel slot (the admin-channel auto-create path,
+ * `ELMER_AUTO_CREATE_ADMIN_CHANNEL`) before any turn exists. There is no
+ * operator; the action is initiated by the bridge's own configuration.
+ * Recorded so the audit log answers "did the bridge mutate the radio
+ * itself, or did an operator?" without ambiguity.
  */
 export type AuthoritySource =
   | "admin-channel"
   | "operator-dm"
   | "autonomous"
+  | "bootstrap"
   | undefined;
 
 /**
  * The combined output of {@link resolveTurnAuthority} — the authority
  * itself plus the path that granted it. Audit always wants both.
+ *
+ * `matchedPubkey` is set only on the `"operator-dm"` path; it is the
+ * (normalized, lowercase) allowlist entry whose prefix matched the
+ * sender's `contactKey`. Captured here so the §8.7 audit record can
+ * answer "which operator?" after an incident — the bidirectional
+ * prefix match is one-to-many in principle, and without the matched
+ * entry the audit can't distinguish operator-Alice from operator-Bob.
  */
 export interface ResolvedAuthority {
   authority: TurnAuthority;
   source: AuthoritySource;
+  matchedPubkey?: string;
 }
+
+/**
+ * Minimum length we require of an inbound contact's pubkey/prefix before
+ * we attempt operator matching. The configured allowlist's per-entry
+ * floor is `{12,}` hex (48 bits — the accidental-collision-resistance
+ * argument). With bidirectional prefix matching, a *sender* shorter than
+ * 12 hex would collapse the effective key space to whatever the device
+ * emitted — so we enforce the same floor symmetrically here.
+ */
+const MIN_OPERATOR_CONTACT_KEY_HEX = 12;
 
 /**
  * The output of {@link decide}: what the integrating wrap should do with
@@ -159,11 +185,25 @@ export function resolveTurnAuthority(
     if (ctx.decryptVerified !== true) {
       return { authority: undefined, source: undefined };
     }
-    if (ctx.contactKey === undefined || ctx.contactKey.trim() === "") {
+    if (ctx.contactKey === undefined) {
       return { authority: undefined, source: undefined };
     }
-    if (matchesOperatorPubkey(ctx.contactKey, inputs.operatorPubkeys)) {
-      return { authority: "operator", source: "operator-dm" };
+    const senderLc = ctx.contactKey.trim().toLowerCase();
+    // Short-sender floor: the bidirectional prefix matcher gives whatever
+    // bits the sender carries — a 6-hex sender against a 64-hex allowlist
+    // entry would match on only 24 bits. Reject below the same 12-hex
+    // collision-resistance floor `parseOperatorPubkeys` enforces on
+    // allowlist entries.
+    if (senderLc.length < MIN_OPERATOR_CONTACT_KEY_HEX) {
+      return { authority: undefined, source: undefined };
+    }
+    const matched = matchOperatorPubkey(senderLc, inputs.operatorPubkeys);
+    if (matched !== undefined) {
+      return {
+        authority: "operator",
+        source: "operator-dm",
+        matchedPubkey: matched,
+      };
     }
     return { authority: undefined, source: undefined };
   }
@@ -173,25 +213,27 @@ export function resolveTurnAuthority(
 /**
  * Case-insensitive hex-prefix match between a `contactKey` (from
  * `TrafficEvent.sender`, often a `pubKeyPrefix` rather than the full 64-hex
- * pubkey) and a configured operator pubkey. Either side may be the prefix
- * of the other — what we want is "do they refer to the same identity?".
+ * pubkey) and the configured operator pubkey allowlist. Either side may be
+ * the prefix of the other — what we want is "do they refer to the same
+ * identity?".
  *
- * Mirrors the self-echo layer-2 prefix logic in `src/meshcore/filter.ts` so
- * operators add their pubkey to config exactly once, whatever length they
- * choose to specify.
+ * Returns the matched allowlist entry (already normalized — `parseOperatorPubkeys`
+ * lowercases + trims) so the audit record can name which operator was
+ * recognized, or `undefined` for no match.
+ *
+ * The caller MUST pre-normalize `senderLc` (lowercase + trim) AND enforce
+ * {@link MIN_OPERATOR_CONTACT_KEY_HEX} on its length; both are done at the
+ * one caller, `resolveTurnAuthority`.
  */
-function matchesOperatorPubkey(
-  contactKey: string,
+function matchOperatorPubkey(
+  senderLc: string,
   operatorPubkeys: readonly string[],
-): boolean {
-  const senderLc = contactKey.toLowerCase().trim();
+): string | undefined {
   for (const pk of operatorPubkeys) {
-    const pkLc = pk.toLowerCase().trim();
-    if (pkLc === "") continue;
-    if (pkLc.startsWith(senderLc)) return true;
-    if (senderLc.startsWith(pkLc)) return true;
+    if (pk.startsWith(senderLc)) return pk;
+    if (senderLc.startsWith(pk)) return pk;
   }
-  return false;
+  return undefined;
 }
 
 /**

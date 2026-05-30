@@ -92,20 +92,39 @@ describe("resolveTurnAuthority — operator-DM path (PRD §8.4 extended)", () =>
     expect(resolveTurnAuthority(ctx, withOperators())).toEqual({
       authority: "operator",
       source: "operator-dm",
+      matchedPubkey: OPERATOR_A,
     });
   });
 
   it("operator: sender is a hex prefix of an allowlisted full pubkey", () => {
     // The device-layer emits `sender` as a pubKeyPrefix; the allowlist may
-    // contain the longer canonical key. Either-side prefix-matches.
+    // contain the longer canonical key. Either-side prefix-matches — but
+    // both sides must meet the 12-hex collision-resistance floor (see
+    // MIN_OPERATOR_CONTACT_KEY_HEX in authz.ts). OPERATOR_B is 18 chars;
+    // a 12-char sender prefix of it still satisfies the floor.
     const ctx: TurnContext = {
       kind: "contact",
-      contactKey: "abc123",
+      contactKey: "fedcba987654", // 12-char prefix of OPERATOR_B
       decryptVerified: true,
     };
-    expect(resolveTurnAuthority(ctx, withOperators()).authority).toBe(
-      "operator",
-    );
+    const resolved = resolveTurnAuthority(ctx, withOperators());
+    expect(resolved.authority).toBe("operator");
+    expect(resolved.matchedPubkey).toBe(OPERATOR_B);
+  });
+
+  it("undefined: sender shorter than the 12-hex floor (short-prefix attack)", () => {
+    // A sender too short to carry collision-resistant identity is
+    // rejected — even if its prefix would otherwise have matched an
+    // allowlisted full key. Closes the bidirectional-prefix short-sender
+    // attack surface.
+    const ctx: TurnContext = {
+      kind: "contact",
+      contactKey: "abc1", // 4 chars — below the floor
+      decryptVerified: true,
+    };
+    expect(
+      resolveTurnAuthority(ctx, withOperators()).authority,
+    ).toBeUndefined();
   });
 
   it("operator: allowlisted prefix matches a longer sender", () => {
