@@ -69,6 +69,8 @@ export const TOOL_NAMES = {
   SEND_MESH_MESSAGE: "send_mesh_message",
   ADMIN_COMMAND: "admin_command",
   JOIN_CHANNEL: "join_channel",
+  SET_NODE_PASSWORD: "set_node_password",
+  FORGET_NODE_PASSWORD: "forget_node_password",
   REPORT_OUTCOME: "report_outcome",
 } as const;
 
@@ -120,6 +122,8 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
     SEND_MESH_MESSAGE_DEF,
     ADMIN_COMMAND_DEF,
     JOIN_CHANNEL_DEF,
+    SET_NODE_PASSWORD_DEF,
+    FORGET_NODE_PASSWORD_DEF,
     REPORT_OUTCOME_DEF,
   ];
 
@@ -140,6 +144,10 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
           return await handleAdminCommand(inputs.mcp, input);
         case TOOL_NAMES.JOIN_CHANNEL:
           return await handleJoinChannel(inputs.mcp, input);
+        case TOOL_NAMES.SET_NODE_PASSWORD:
+          return await handleSetNodePassword(inputs.mcp, input);
+        case TOOL_NAMES.FORGET_NODE_PASSWORD:
+          return await handleForgetNodePassword(inputs.mcp, input);
         case TOOL_NAMES.REPORT_OUTCOME:
           return await handleReportOutcome(inputs.recordOutcome, input);
         default:
@@ -333,6 +341,66 @@ const JOIN_CHANNEL_DEF: CustomToolDef = {
   },
 };
 
+const SET_NODE_PASSWORD_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.SET_NODE_PASSWORD,
+  description:
+    "Persist the admin login password the bridge will use when issuing " +
+    "`admin_command` (or remote `get_telemetry`) against `node`. " +
+    "`password` is the operator-supplied secret (max 256 chars). This is " +
+    "the **bridge's local credential cache** — it does NOT change the " +
+    "node's own password and never transmits on the mesh. The node must " +
+    "already be in the device's contact list (a typo'd name is rejected " +
+    "by the device layer so credentials never silently land under the " +
+    "wrong key). Overwrites any existing entry for that node. The stored " +
+    "password persists across bridge restarts under `MESHCORE_STATE_DIR`. " +
+    "Honored only from a verified operator-allowlisted DM or an admin-" +
+    "channel post on a node the operator's policy authorizes sensitive-" +
+    "tier actions on; the bridge rejects this tool from anywhere else " +
+    "and the audit log records every attempt with the password redacted.",
+  input_schema: {
+    type: "object",
+    properties: {
+      node: {
+        type: "string",
+        description:
+          "Contact identifier of the target node: display name, or hex public-key prefix.",
+      },
+      password: {
+        type: "string",
+        description:
+          "Admin login password the bridge should use for this node (max 256 chars).",
+      },
+    },
+    required: ["node", "password"],
+  },
+};
+
+const FORGET_NODE_PASSWORD_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.FORGET_NODE_PASSWORD,
+  description:
+    "Remove the bridge's stored admin login password for `node`. " +
+    "Subsequent `admin_command` / remote `get_telemetry` calls against " +
+    "that node fall back to the environment-default credential (the guest " +
+    "password unless the operator pre-configured `MESHCORE_LOGIN_PASSWORD` " +
+    "/ `MESHCORE_NODE_PASSWORDS`). No-op when no entry existed — the end " +
+    "state is the same either way. Same authority gate as `set_node_" +
+    "password`: honored only from a verified operator-allowlisted DM or " +
+    "admin-channel post on a node the operator's policy authorizes.",
+  input_schema: {
+    type: "object",
+    properties: {
+      node: {
+        type: "string",
+        description:
+          "Contact identifier of the target node: display name, or hex public-key prefix.",
+      },
+    },
+    required: ["node"],
+  },
+};
+
 const REPORT_OUTCOME_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.REPORT_OUTCOME,
@@ -460,6 +528,47 @@ async function handleJoinChannel(
   return {
     content:
       `joined channel index=${result.index} name=${JSON.stringify(result.name)}`,
+  };
+}
+
+/**
+ * `set_node_password` — pass `{ node, password }` through to `meshcore-mcp`'s
+ * `set_credential` (PRD §8.4 extended Phase 2). The §8.6 authority gate
+ * (`withAdminAuthz` → `handleSetNodePassword`) keeps this from running on
+ * non-operator turns; the M3 facade just executes when reached.
+ *
+ * The result content names the node but never the password — the device
+ * layer's `set_credential` output schema is `{ node, stored: true }` with no
+ * password echo. The bridge's audit-side default-deny redaction provides
+ * defense in depth: even if the resultSummary accidentally carried a secret
+ * later, the audit sink would replace it with the redaction marker.
+ */
+async function handleSetNodePassword(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseSetNodePasswordInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const result = await mcp.setCredential(parsed.node, parsed.password);
+  return { content: `stored credential for ${result.node}` };
+}
+
+/**
+ * `forget_node_password` — pass `{ node }` through to `meshcore-mcp`'s
+ * `forget_credential`. Same gate as `set_node_password`. The result echoes
+ * whether a stored entry was actually removed.
+ */
+async function handleForgetNodePassword(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseForgetNodePasswordInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const result = await mcp.forgetCredential(parsed.node);
+  return {
+    content: result.removed
+      ? `forgot credential for ${result.node}`
+      : `no stored credential for ${result.node} (no-op)`,
   };
 }
 
@@ -715,6 +824,59 @@ function parseJoinChannelInput(input: unknown): JoinChannelParse {
     secret: trimmedSecret,
     index: index as number | undefined,
   };
+}
+
+interface SetNodePasswordParse {
+  node: string;
+  password: string;
+  error?: string;
+}
+
+/** Maximum password length, matched verbatim from meshcore-mcp's `set_credential` schema. */
+const MAX_NODE_PASSWORD_LENGTH = 256;
+
+function parseSetNodePasswordInput(input: unknown): SetNodePasswordParse {
+  const node = readProp(input, "node");
+  const password = readProp(input, "password");
+  if (typeof node !== "string" || node.trim() === "") {
+    return {
+      node: "",
+      password: "",
+      error: "`node` is required — a contact name or hex public-key prefix",
+    };
+  }
+  if (typeof password !== "string" || password.length === 0) {
+    return {
+      node: "",
+      password: "",
+      error: "`password` is required — the admin login password to store",
+    };
+  }
+  if (password.length > MAX_NODE_PASSWORD_LENGTH) {
+    return {
+      node: "",
+      password: "",
+      error:
+        `\`password\` must be at most ${MAX_NODE_PASSWORD_LENGTH} characters (device-layer limit)`,
+    };
+  }
+  return { node: node.trim(), password };
+}
+
+interface ForgetNodePasswordParse {
+  node: string;
+  error?: string;
+}
+
+function parseForgetNodePasswordInput(input: unknown): ForgetNodePasswordParse {
+  const node = readProp(input, "node");
+  if (typeof node !== "string" || node.trim() === "") {
+    return {
+      node: "",
+      error: "`node` is required — a contact name or hex public-key prefix",
+    };
+  }
+  return { node: node.trim() };
 }
 
 interface ReportOutcomeParse {

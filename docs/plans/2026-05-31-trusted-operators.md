@@ -210,68 +210,92 @@ through the bootstrap path with explicit configuration.
 
 ---
 
-## 5. Phase 2 — `set_node_password` (deferred)
+## 5. Phase 2 — `set_node_password` / `forget_node_password` (shipped)
 
 Use case: an operator DMs *"Here's the admin password for Eagles Nest: …"*
-and the bridge updates the credential meshcore-mcp uses for that node's
-admin login on subsequent `admin_command` calls.
+and the bridge stores the credential meshcore-mcp uses for that node's
+admin login. Subsequent `admin_command` / remote `get_telemetry` calls
+log in with the new value. A complementary *"forget eagles-nest"* lets
+the operator drop the cached credential.
 
-**Blocked on a `@dpup/meshcore-mcp` API.** The library currently reads
-credentials only at process start (`MESHCORE_LOGIN_PASSWORD` /
-`MESHCORE_NODE_PASSWORDS` env vars, or their `*_FILE` variants). Runtime
-updates can't reach the device-layer login without a subprocess restart.
+**Unblocked in `@dpup/meshcore-mcp` v0.1.2** — the library now ships
+top-level `set_credential` / `forget_credential` tools, backed by a
+persistent `JsonFileCredentialStore` (at `MESHCORE_STATE_DIR/credentials.json`,
+`0600`).
 
-### 5.1 Proposed `meshcore-mcp` addition
+### 5.1 Device-layer surface (`meshcore-mcp` v0.1.2)
 
 ```
 Tool name:   set_credential
-Inputs:      node (string), password (string)
-Description: Update the `CredentialsProvider`'s entry for `node`. Subsequent
-             admin login attempts against that node use the new value
-             immediately. `secret: true` on the registry entry — params
-             must redact in the bridge's audit retention.
-Scope:       home + remote (this is bridge-side credential cache, not a
-             device command).
-Tier:        sensitive
-Annotations: { readOnlyHint:false, destructiveHint:false, idempotentHint:true }
+Inputs:      node (string), password (string, max 256 chars)
+Output:      { node, stored: true }   ← no password echo
+Scope:       server-state only (never touches the device)
+Persistence: $MESHCORE_STATE_DIR/credentials.json (0600)
+
+Tool name:   forget_credential
+Inputs:      node (string)
+Output:      { node, removed: boolean }
+Scope:       server-state only
 ```
 
-The `secret: true` flag piggybacks the existing `ADMIN_COMMANDS` secret-
-redaction mechanism — meshcore-mcp surfaces it in its registry; the
-bridge's audit sink redacts `params` and `resultSummary` on records keyed
-on that flag (see `src/admin/audit.ts`).
+Both are top-level MCP tools (not part of `admin`), parallel to the
+existing `set_channel`. The device layer **already redacts the
+password** at every level of its surface — the output schema doesn't
+include a `password` field, and `MeshService.setCredential` stores the
+value in memory + the credentials file without echoing it back.
 
-### 5.2 Bridge-side, once the tool lands
+### 5.2 Bridge-side (shipped)
 
-Phase 2 collapses to:
+1. `TOOL_NAMES.SET_NODE_PASSWORD` / `TOOL_NAMES.FORGET_NODE_PASSWORD` with
+   `CustomToolDef`s, runtime parsers, and executor branches in `src/agent/tools.ts`.
+2. `MeshcoreMcpClient.setCredential` / `.forgetCredential` wrap the new
+   top-level MCP tools.
+3. `withAdminAuthz`'s `GATED_TOOL_HANDLERS` registry gets two new
+   entries via a small `makeCredentialGate(command)` factory. Both
+   tools route through the same `runGateDecision` pipeline as
+   `admin_command`:
+   - **Tier**: `sensitive`.
+   - **Target allowlist**: same as `admin_command` — the node must be on
+     the per-node policy table (or be the home node). Unallowlisted ⇒
+     reject with audit.
+   - **Required authority**: from `policy.required(node, "sensitive")`.
+     The §8.6 conservative home default for sensitive tier is `never`,
+     so operators must explicitly opt each remote node's `sensitive`
+     tier into `operator+confirm` (or `operator`) in
+     `ELMER_ADMIN_POLICY`. Example:
+     ```json
+     {"rocky-ridge": {"sensitive": "operator+confirm"}}
+     ```
+4. Prompt explains both tools in agent-voice prose, including the
+   "**never echo a password back over the mesh**" rule.
+5. `test/admin/node-password.test.ts` mirrors `test/admin/join-channel.test.ts`:
+   operator DM, admin-channel post, non-allowlisted DM, non-allowlisted
+   node, autonomous, forget round-trip + no-op — and an explicit assertion
+   that the password never appears in the JSON-serialized audit record.
 
-1. Add `SET_NODE_PASSWORD` to `TOOL_NAMES`; define the `CustomToolDef` and
-   the parser; executor delegates to `meshcore-mcp.set_credential`.
-2. Extend `withAdminAuthz` to intercept `set_node_password` (one more
-   helper paralleling `handleJoinChannel`). Tier `"sensitive"`, required
-   authority `"operator+confirm"` — this routes through the M7 confirmation
-   flow even for operators, because a wrong password is unrecoverable
-   without out-of-band intervention.
-3. Update the prompt to explain the use case.
-4. Tests in the same shape as `test/admin/join-channel.test.ts`.
+### 5.3 Audit redaction
 
-No bridge-side credential storage — the secret lives entirely on the
-`meshcore-mcp` side.
+The default-deny audit redaction (#6 from the post-Phase-1 review)
+covers these tools without an explicit registry entry: `set_node_password`
+and `forget_node_password` aren't in `ADMIN_COMMANDS` and aren't on
+`KNOWN_NON_SECRET_COMMANDS`, so `createAudit` treats them as
+secret-bearing — `params` and `resultSummary` are replaced with the
+`[redacted: secret command]` marker before the sink ever sees the
+record. The integration test pins this with
+`expect(JSON.stringify(auditRecord)).not.toContain(PASSWORD)`.
 
-### 5.3 If runtime credential update doesn't land
+### 5.4 Operator deployment notes
 
-The fallback is bridge-side persistent credential storage:
-
-- separate file from `.elmer-state.json` (sensitivity tier);
-- `0o600` minimum, encrypted at rest with an operator-supplied key;
-- documented as a secret store the operator owns;
-- bridge writes through on a `set_node_password` call;
-- bridge restarts `meshcore-mcp` subprocess on credential change (loses
-  live-traffic subscription momentarily — operationally unpleasant).
-
-This is more surface than I want to design before the cleaner path is
-ruled out. Phase 2 stays paused until the `meshcore-mcp` `set_credential`
-tool lands or is rejected.
+- `MESHCORE_STATE_DIR` must be writable by the bridge's user. The
+  credentials file lands at `${MESHCORE_STATE_DIR}/credentials.json`
+  with `0600` permissions. Production deploys should mount it on a
+  durable, encrypted-at-rest volume.
+- Restoring from backup: the credentials file is the source of truth
+  for stored passwords. Backing it up implies backing up node
+  credentials; recovery is a file restore, not a per-node re-set.
+- A wrong stored password is recovered via `forget_node_password` (or
+  by deleting the entry from the credentials file) followed by a fresh
+  `set_node_password`.
 
 ---
 
@@ -298,7 +322,6 @@ tool lands or is rejected.
 ## 7. Build order
 
 1. **Phase 1 (this repo) — DONE.**
-2. **`@dpup/meshcore-mcp` `set_credential` tool — maintainer.**
-3. **Phase 2 (this repo)** — short follow-up adding `set_node_password`,
-   the new tool def + parser + executor, the extension to
-   `withAdminAuthz`, prompt update, and tests.
+2. **`@dpup/meshcore-mcp` `set_credential` / `forget_credential` tools (v0.1.2) — DONE.**
+3. **Phase 2 (this repo) — DONE.** `set_node_password` + `forget_node_password`
+   tools, gated by `withAdminAuthz` against per-node `sensitive`-tier policy.

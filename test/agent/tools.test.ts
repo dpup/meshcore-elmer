@@ -95,11 +95,13 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
       },
     });
 
-    // The facade registers exactly the eight tools (PRD §7 + join_channel
-    // from the operator-DM extension).
+    // The facade registers exactly the ten tools (PRD §7 plus the
+    // operator-DM extension: join_channel + set_node_password +
+    // forget_node_password).
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         "admin_command",
+        "forget_node_password",
         "get_contacts",
         "get_node_status",
         "get_recent_activity",
@@ -107,6 +109,7 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
         "join_channel",
         "report_outcome",
         "send_mesh_message",
+        "set_node_password",
       ].sort(),
     );
 

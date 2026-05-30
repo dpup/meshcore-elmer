@@ -320,6 +320,53 @@ export class MeshcoreMcpClient {
   }
 
   /**
+   * `set_credential` — persist the password the server logs into `node` with
+   * for subsequent `admin` / remote `get_node_health` calls. The bridge
+   * exposes this to the agent via the `set_node_password` facade tool so
+   * an operator can hand over a node's admin password by DM ("the password
+   * for rocky-ridge is …") and have it survive a bridge restart.
+   *
+   * **Server-state-only.** Never touches the device. Separate from the
+   * `set-admin-password` admin command, which changes the *node's* own
+   * password over the wire. The password is stored on disk at
+   * `MESHCORE_STATE_DIR/credentials.json` with `0600` permissions and
+   * never echoed in the result.
+   *
+   * Returns the device-layer's structured output (`{ node, stored: true }`)
+   * verbatim. Throws if `node` is unknown to the device (typo'd names are
+   * rejected server-side so a credential can't silently land under a key
+   * that's never looked up).
+   */
+  async setCredential(
+    node: string,
+    password: string,
+  ): Promise<{ node: string; stored: true }> {
+    return this.callStructured<{ node: string; stored: true }>(
+      "set_credential",
+      { node, password },
+    );
+  }
+
+  /**
+   * `forget_credential` — remove `node`'s stored login password from the
+   * server's persistent credential store. Subsequent `admin` / remote
+   * `get_node_health` calls fall back to the env-default credential
+   * resolver (the guest password, unless `MESHCORE_LOGIN_PASSWORD` /
+   * `MESHCORE_NODE_PASSWORDS` is set).
+   *
+   * `removed` is `false` when no entry existed — the end state is the
+   * same either way.
+   */
+  async forgetCredential(
+    node: string,
+  ): Promise<{ node: string; removed: boolean }> {
+    return this.callStructured<{ node: string; removed: boolean }>(
+      "forget_credential",
+      { node },
+    );
+  }
+
+  /**
    * Read `meshcore://channels` — the connected node's configured channel
    * slots (PRD §8.7). Used **once at startup** by the bridge (M8) to resolve
    * the configured `adminChannel` name (or `"#<index>"`) to the numeric

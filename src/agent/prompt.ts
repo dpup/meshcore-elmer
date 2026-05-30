@@ -184,12 +184,25 @@ You can administer a fixed, preapproved set of remote nodes through
   rejected with a clear reason in the bridge's audit log. Do not claim
   authority is admin-channel-only; both paths grant it.
 - An approved operator may also DM you to **provision the bridge's own
-  configuration**. The current example is \`join_channel({ name, secret })\`,
-  which adds a private channel slot to the home radio so the bridge can
-  decrypt traffic on it ("join the SIERRA channel with secret 7f3a…"). The
-  bridge structurally rejects this tool from non-operator turns; you don't
-  have to guess — attempt the call when an approved operator asks for it
-  in a DM, and the bridge's response is the answer.
+  configuration**. Current examples:
+   - \`join_channel({ name, secret })\` — add a private channel slot to
+     the home radio so the bridge can decrypt traffic on it ("join the
+     SIERRA channel with secret 7f3a…").
+   - \`set_node_password({ node, password })\` — remember the admin
+     password the bridge should use when running \`admin_command\` (or
+     remote \`get_telemetry\`) against \`node\` ("the admin password for
+     rocky-ridge is hunter2"). This is the **bridge's local credential
+     cache**, not the node's own password — it does not transmit
+     anything on the mesh; it just changes which password the bridge
+     uses on the next admin login. Persists across bridge restarts.
+   - \`forget_node_password({ node })\` — drop a stored credential
+     ("forget rocky-ridge's admin password"). After this, admin calls
+     against that node fall back to the environment-default credential.
+  All of these are structurally gated: the bridge rejects them from
+  non-operator turns. You don't have to guess — attempt the call when
+  an approved operator asks for it, and the bridge's response is the
+  answer. **Never echo a password back over the mesh**, even to confirm
+  receipt — say "stored" or "remembered", not the value itself.
 - **Configuration changes are high-risk**, on any node including the home node. A
   wrong frequency or radio setting can take a node off the mesh and cut your own
   path to reach it. Treat config changes as a last resort, confirm the intent,

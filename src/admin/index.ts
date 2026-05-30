@@ -366,10 +366,108 @@ const handleJoinChannel: GatedToolHandler = async (gate) => {
   });
 };
 
+/**
+ * Gate `set_node_password` / `forget_node_password` (PRD §8.4 extended,
+ * Phase 2 of the trusted-operators spec). Both tools take `{ node }`
+ * and target a single remote (or home) node; both write to
+ * `meshcore-mcp`'s **bridge-side credential store** — no mesh traffic,
+ * no device-side mutation, but a wrong credential is unrecoverable
+ * without operator action so the §8 gate applies.
+ *
+ *  1. Parse `node` from the agent's input.
+ *  2. Allowlist-check the target (same fail-closed posture as
+ *     `admin_command`; an unconfigured node ⇒ "never").
+ *  3. `policy.required(node, "sensitive")` — the conservative home
+ *     default for sensitive tier is `never`, so operators who want to
+ *     use these tools against a node must explicitly opt that node's
+ *     sensitive tier into `operator+confirm` (or `operator`) in
+ *     `ELMER_ADMIN_POLICY`.
+ *  4. Standard `runGateDecision` pipeline.
+ *
+ * Every branch writes one {@link AdminAuditRecord}. The default-deny
+ * audit redaction (`src/admin/audit.ts`) strips any params /
+ * resultSummary on these tool names since they aren't in `ADMIN_COMMANDS`
+ * and aren't on the `KNOWN_NON_SECRET_COMMANDS` opt-out list — the
+ * password never reaches the sink, even on rejected calls.
+ */
+function makeCredentialGate(
+  command: "set_node_password" | "forget_node_password",
+): GatedToolHandler {
+  return async (gate) => {
+    const { inputs, resolveOpts, ctx, input } = gate;
+    const targetNode = readStringProp(input, "node");
+    if (targetNode === undefined || targetNode.trim() === "") {
+      const reason = `${command} requires a non-empty \`node\``;
+      const resolved = resolveTurnAuthority(ctx, resolveOpts);
+      safeAudit(inputs, {
+        ts: 0,
+        targetNode: "",
+        command,
+        tier: "sensitive",
+        ...authorityFields(resolved),
+        requiredAuthority: "unknown",
+        decision: "rejected",
+        rejectReason: reason,
+        trigger: triggerOf(ctx),
+        outcome: "rejected",
+      });
+      return errorResult(`${command} rejected: ${reason}`);
+    }
+    const node = targetNode.trim();
+
+    if (!inputs.policy.isAllowlisted(node)) {
+      const reason =
+        `target "${node}" is not on the admin node allowlist ` +
+        `(home is implicit; remote nodes must be configured)`;
+      const resolved = resolveTurnAuthority(ctx, resolveOpts);
+      safeAudit(inputs, {
+        ts: 0,
+        targetNode: node,
+        command,
+        tier: "sensitive",
+        ...authorityFields(resolved),
+        requiredAuthority: "never",
+        decision: "rejected",
+        rejectReason: reason,
+        trigger: triggerOf(ctx),
+        outcome: "rejected",
+      });
+      return errorResult(`${command} rejected: ${reason}`);
+    }
+
+    const resolved = resolveTurnAuthority(ctx, resolveOpts);
+    const baseRec = {
+      ts: 0 as const,
+      targetNode: node,
+      command,
+      tier: "sensitive" as const,
+      ...authorityFields(resolved),
+      requiredAuthority: inputs.policy.required(node, "sensitive"),
+      trigger: triggerOf(ctx),
+    };
+
+    return runGateDecision({
+      gate,
+      resolved,
+      baseRec,
+      errorLabel: command,
+    });
+  };
+}
+
+/** Pull a string prop off an input object — used for early target-node parsing. */
+function readStringProp(input: unknown, key: string): string | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+  const v = (input as Record<string, unknown>)[key];
+  return typeof v === "string" ? v : undefined;
+}
+
 /** Operator-gated tools. Add a new entry to gate a new tool — no switch edit. */
 const GATED_TOOL_HANDLERS: ReadonlyMap<string, GatedToolHandler> = new Map([
   [TOOL_NAMES.ADMIN_COMMAND, handleAdminCommand],
   [TOOL_NAMES.JOIN_CHANNEL, handleJoinChannel],
+  [TOOL_NAMES.SET_NODE_PASSWORD, makeCredentialGate("set_node_password")],
+  [TOOL_NAMES.FORGET_NODE_PASSWORD, makeCredentialGate("forget_node_password")],
 ]);
 
 // ---------------------------------------------------------------------------

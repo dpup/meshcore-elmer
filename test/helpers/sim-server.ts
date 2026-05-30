@@ -36,7 +36,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { MeshCoreClient } from "@dpup/meshcore-ts";
 import { SimClock, SimConnection, toMillis } from "@dpup/meshcore-sim";
 import type { MeshWorld, Scenario } from "@dpup/meshcore-sim";
-import { MeshService, createServer } from "@dpup/meshcore-mcp";
+import {
+  InMemoryCredentialStore,
+  MeshService,
+  createServer,
+} from "@dpup/meshcore-mcp";
 
 /** Options for {@link makeSimServer}. */
 export interface MakeSimServerOptions {
@@ -115,7 +119,11 @@ export async function makeSimServer(
     scenario: opts.scenario,
   });
   const meshClient = new MeshCoreClient(sim.asConnection(), { autoSync: true });
-  const service = new MeshService(meshClient, clock);
+  // v0.1.2 requires a credentialStore on MeshService — use the process-local
+  // store the package ships for this exact purpose (no I/O, fresh per test).
+  const service = new MeshService(meshClient, clock, {
+    credentialStore: new InMemoryCredentialStore(),
+  });
   await service.start();
 
   const server = createServer({ service });
