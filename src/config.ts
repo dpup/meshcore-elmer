@@ -30,6 +30,7 @@ import { z } from "zod";
 
 import type { RiskTier } from "@dpup/meshcore-mcp";
 
+import { DEFAULT_STATE_FILE } from "./state.js";
 import { SUPERVISOR_INTERVAL_DEFAULT_MS } from "./supervisor.js";
 
 /** The default agent model (PRD §6). */
@@ -94,6 +95,16 @@ export interface ElmerConfig {
    * with a quietly wrong cadence.
    */
   supervisor: { intervalMs: number };
+
+  /**
+   * Path to the bridge's local state file (the dev-side analog of production
+   * env injection — see `src/state.ts`). Default `.elmer-state.json` in the
+   * working directory; override via `ELMER_STATE_FILE`. The env-var path
+   * stays authoritative — when `ELMER_AGENT_ID` etc. are set they win — so
+   * this field is purely the fallback path the bridge reads when env vars
+   * are absent and the path it writes minted ids back to.
+   */
+  stateFile: string;
 }
 
 /**
@@ -260,6 +271,10 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   default `{}`.
  * - `ELMER_SUPERVISOR_INTERVAL_MS` — the M6 scheduled-check cadence in ms
  *   (PRD §4.2); default {@link SUPERVISOR_INTERVAL_DEFAULT_MS} (15 minutes).
+ * - `ELMER_STATE_FILE` — path to the bridge's local state file (see
+ *   `src/state.ts`); default `.elmer-state.json` in the working directory.
+ *   The env-var bootstrap ids above still win; this is the fallback path the
+ *   bridge reads when they're absent and writes minted ids back to.
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -308,5 +323,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     adminChannel,
     adminPolicy,
     supervisor: { intervalMs: supervisorIntervalMs },
+    stateFile: readVar(env, "ELMER_STATE_FILE") ?? DEFAULT_STATE_FILE,
   };
 }

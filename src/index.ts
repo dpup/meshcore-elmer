@@ -68,7 +68,30 @@ import { createCoalescer } from "./meshcore/coalescer.js";
 import { EventLog } from "./meshcore/eventlog.js";
 import { MeshcoreMcpClient } from "./meshcore/mcp-client.js";
 import type { ChannelSlot } from "./meshcore/mcp-client.js";
+import { readState, writeState } from "./state.js";
+import type { BridgeState } from "./state.js";
 import { createSupervisor } from "./supervisor.js";
+
+/**
+ * Persist `next` to the state file iff it differs from `prev`. Returns the
+ * effective new state. The diff guard keeps the write idempotent — a reattach
+ * run that found everything in env or the state file is a no-op.
+ */
+function persistIfChanged(
+  path: string,
+  prev: BridgeState,
+  next: BridgeState,
+): BridgeState {
+  if (
+    prev.agentId === next.agentId &&
+    prev.environmentId === next.environmentId &&
+    prev.sessionId === next.sessionId
+  ) {
+    return prev;
+  }
+  writeState(path, next);
+  return next;
+}
 
 /** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
 function logInfo(message: string): void {
@@ -290,22 +313,40 @@ export async function main(): Promise<BootHandles> {
   // this is a triple-retrieve and the session reattaches to its prior
   // conversation history (PRD §10). On a fresh boot the helpers create the
   // resources and log the new ids to stderr for the operator to persist.
+  // Bootstrap the three Managed Agents resources with the layered precedence
+  // documented in `src/state.ts`: env var > state file > mint + persist. The
+  // env-var path stays authoritative (production injects from SSM/Secrets);
+  // the state file is the dev convenience that means an operator does not
+  // have to copy-paste minted ids from stderr into `.env.local`.
+  //
+  // A malformed state file is fatal here on purpose — silently discarding a
+  // stale id risks orphaning a paid-for cloud resource on the next mint
+  // (see `readState`'s docstring); `rm <stateFile>` is the explicit reset.
+  logInfo(`reading bridge state file (${config.stateFile})`);
+  let state: BridgeState = readState(config.stateFile);
+
   logInfo("bootstrapping Managed Agents agent + environment + session");
   const anthropic = new Anthropic({ apiKey: config.anthropicApiKey });
+
   const agentId = await ensureAgent(anthropic, {
     model: config.model,
-    agentId: config.agentId,
+    agentId: config.agentId ?? state.agentId,
     tools,
     system: SYSTEM_PROMPT,
   });
+  state = persistIfChanged(config.stateFile, state, { ...state, agentId });
+
   const environmentId = await ensureEnvironment(anthropic, {
-    environmentId: config.environmentId,
+    environmentId: config.environmentId ?? state.environmentId,
   });
+  state = persistIfChanged(config.stateFile, state, { ...state, environmentId });
+
   const sessionId = await ensureSession(anthropic, {
     agentId,
     environmentId,
-    sessionId: config.sessionId,
+    sessionId: config.sessionId ?? state.sessionId,
   });
+  state = persistIfChanged(config.stateFile, state, { ...state, sessionId });
 
   const session = new ManagedAgentSession({
     client: anthropic,

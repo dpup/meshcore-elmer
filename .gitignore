@@ -12,3 +12,14 @@ package-lock.json
 
 # Claude Code local settings (per-user; not shared)
 .claude/settings.local.json
+
+# Local run config — carries the operator's API key and device transport
+# secrets; never committed. Source it before `bun run dev` (see README).
+.env.local
+.env.*.local
+
+# Bridge state file (dev-side analog of production env injection — see
+# src/state.ts). Carries the minted agent / environment / session ids
+# the bridge reattaches with across restarts. Operator-readable JSON.
+.elmer-state.json
+.elmer-state.*.json
