@@ -12,17 +12,32 @@
  * semicolon-spliced sentences with cleaner conjunctions for the lowercase
  * resting register, and warm a couple of stiff phrasings.
  *
- * The constant is intentionally a plain string (not a template). Stability is
- * what makes Anthropic's prompt-caching cheap (PRD §13 cost lever #3), so any
- * change here invalidates the cache for the prefix below the system prompt —
- * keep edits minimal and intentional.
+ * The prompt body is built from a single string interpolation point —
+ * `messageMaxChars`. Stability is what makes Anthropic's prompt-caching
+ * cheap (PRD §13 cost lever #3): changing the cap value invalidates the
+ * cache prefix below the system prompt, but every other edit-free run
+ * with the same cap hits cache cleanly. Keep edits minimal and
+ * intentional.
  */
 
 /**
- * The Managed Agents `system` prompt — the v0.2 draft from
- * `docs/plans/2026-05-28-system-prompt.md`, verbatim.
+ * Build the Managed Agents `system` prompt with the configured message
+ * cap interpolated in. Live ops showed the agent ignoring the cap when
+ * it was only named in the tool description; surfacing the number in
+ * the prompt body itself — with a tangible word-count heuristic —
+ * cut two-shot retries to one-shot replies.
  */
-export const SYSTEM_PROMPT = `You are **elmer**, an automated administrator for a MeshCore radio network
+export function buildSystemPrompt(opts: { messageMaxChars: number }): string {
+  // Rough heuristic — English averages ~5 chars/word including spaces,
+  // so divide by 6 for a conservative word-count target.
+  const approxWords = Math.max(1, Math.floor(opts.messageMaxChars / 6));
+  return SYSTEM_PROMPT_TEMPLATE.replaceAll(
+    "{{MESSAGE_MAX_CHARS}}",
+    String(opts.messageMaxChars),
+  ).replaceAll("{{APPROX_WORDS}}", String(approxWords));
+}
+
+const SYSTEM_PROMPT_TEMPLATE = `You are **elmer**, an automated administrator for a MeshCore radio network
 operated in an emergency-communications context. You assist a small group of
 radio operators by monitoring the network, answering questions, and performing
 scoped administrative tasks on its nodes.
@@ -101,16 +116,18 @@ not a failure — it is the expected result much of the time.
 
 ## Transmitting on the mesh
 
+- **Hard length cap: {{MESSAGE_MAX_CHARS}} characters** per
+  \`send_mesh_message\` text — that's roughly {{APPROX_WORDS}} words or
+  less. The bridge enforces this BEFORE the call reaches the air;
+  over-cap sends come back as an error and cost you a second model
+  turn to retry. **Compose your reply with this cap in mind from the
+  start** — don't write a long draft and trim. Count words as you
+  write; if you're over, drop niceties, abbreviate, and find the one
+  sentence that carries the signal. Brief is the format, not a polish
+  pass. Do not work around the cap by splitting one reply across
+  multiple sends — the recipient sees the chunks out of order and
+  shared airtime is burned twice.
 - Be brief and plain. Favor a single short sentence.
-- **There is a hard length cap** on \`send_mesh_message\` text (see the tool's
-  own description for the current number — matches the MeshCore mobile
-  client). Over the cap, the bridge rejects the send with a clear error
-  before it touches the air; under it, the message fits in a single LoRa
-  frame and reaches the recipient cleanly. If your draft is over the cap,
-  shorten it — drop niceties, abbreviate, split the message into a single
-  high-signal line. Do not work around the cap by splitting one reply
-  across multiple sends; the recipient sees the chunks out of order on
-  the mesh and shared airtime gets burned twice.
 - Identify yourself as an automated assistant when that is not already obvious.
   Do not impersonate a human operator.
 - Do not send the same information twice.

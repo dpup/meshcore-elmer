@@ -44,7 +44,7 @@ import {
   ensureSession,
 } from "../src/agent/bootstrap.js";
 import { ManagedAgentSession } from "../src/agent/managed-session.js";
-import { SYSTEM_PROMPT } from "../src/agent/prompt.js";
+import { buildSystemPrompt } from "../src/agent/prompt.js";
 import { createTools } from "../src/agent/tools.js";
 import { Bridge } from "../src/bridge.js";
 import { EventLog } from "../src/meshcore/eventlog.js";
@@ -126,7 +126,7 @@ describe("Bridge — live smoke against ManagedAgentSession (gated on ANTHROPIC_
         model: "claude-sonnet-4-6",
         agentId: process.env["ELMER_AGENT_ID"],
         tools,
-        system: SYSTEM_PROMPT,
+        system: buildSystemPrompt({ messageMaxChars: 142 }),
       });
       const environmentId = await ensureEnvironment(anthropic, {
         environmentId: process.env["ELMER_ENVIRONMENT_ID"],

@@ -50,7 +50,7 @@ import {
 } from "./agent/bootstrap.js";
 import { ManagedAgentSession } from "./agent/managed-session.js";
 import type { ToolResult, TurnOutcome } from "./agent/session.js";
-import { SYSTEM_PROMPT } from "./agent/prompt.js";
+import { buildSystemPrompt } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
 import { createAudit } from "./admin/audit.js";
 import type { AdminAudit, AdminAuditRecord } from "./admin/audit.js";
@@ -588,7 +588,7 @@ export async function main(): Promise<BootHandles> {
     model: config.model,
     agentId: config.agentId ?? state.agentId,
     tools,
-    system: SYSTEM_PROMPT,
+    system: buildSystemPrompt({ messageMaxChars: config.messageMaxChars }),
   });
   state = persistIfChanged(config.stateFile, state, { ...state, agentId });
 
