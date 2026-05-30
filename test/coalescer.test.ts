@@ -34,6 +34,7 @@ import type { TrafficEvent } from "@dpup/meshcore-mcp";
 import { Bridge, buildContextFromEvent, formatUserMessageWindow } from "../src/bridge.js";
 import { createTools } from "../src/agent/tools.js";
 import {
+  CHANNEL_BURST_TOKENS_DEFAULT,
   createCoalescer,
   MAX_WAIT_DEFAULT_MS,
   PRIORITY_WINDOW_DEFAULT_MS,
@@ -109,6 +110,8 @@ interface Harness {
 
 function makeHarness(opts?: {
   priorityKeywords?: string[];
+  channelBurstTokens?: number;
+  channelRefillIntervalMs?: number;
 }): Harness {
   const clock = new SimClock();
   const session = new FakeAgentSession();
@@ -148,7 +151,11 @@ function makeHarness(opts?: {
     buildContext: (event) => buildContextFromEvent(event),
     formatUserMessage: (events) => formatUserMessageWindow(events),
     clock,
-    tunables: { priorityKeywords: opts?.priorityKeywords ?? [] },
+    tunables: {
+      priorityKeywords: opts?.priorityKeywords ?? [],
+      channelBurstTokens: opts?.channelBurstTokens,
+      channelRefillIntervalMs: opts?.channelRefillIntervalMs,
+    },
   });
 
   return {
@@ -372,73 +379,88 @@ describe("M5 coalescer — `hold` re-arms the buffer (PRD §5.3)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Refractory blocks a second transmit on **channel** threads — after a
-// successful reply turn on a public channel, another channel post arrives
-// within REFRACTORY; the executor returns an error-shaped ToolResult and
-// ONLY ONE send_mesh_message ran.
-//
-// Channel-only is the intent of PRD §5.4: refractory bounds the bot's share
-// of *shared* LoRa airtime and breaks bot↔human feedback loops on a public
-// channel. DMs are 1-1 — there's no shared airtime to bound and the operator
-// expects the back-and-forth to flow. The next scenario pins the DM case.
+// 4. Channel burst budget (PRD §5.4 reframed as a leaky-bucket): a thread
+// can transmit up to `CHANNEL_BURST_TOKENS_DEFAULT` (3) times in quick
+// succession; the (burst+1)th transmit is blocked at the executor; after one
+// `CHANNEL_REFILL_INTERVAL_DEFAULT_MS` (60 s) passes, a token refills and
+// the next transmit unblocks. Channel-only by design — DMs are not budgeted
+// (scenario 4b below).
 // ---------------------------------------------------------------------------
 
-describe("M5 coalescer — refractory blocks a second transmit on channels (PRD §5.4)", () => {
-  it("a second channel post within REFRACTORY drives a turn whose send_mesh_message is refractory-blocked", async () => {
-    const h = makeHarness();
-    // Turn 1: reply + send.
-    h.session.script(
-      scriptTurn({
-        tools: [
-          {
-            name: "send_mesh_message",
-            input: { target: "#3", text: "first reply" },
-          },
-          {
-            name: "report_outcome",
-            input: { decision: "reply", reason: "answered" },
-          },
-        ],
-        outcome: { decision: "reply", reason: "answered" },
-      }),
-    );
-    // Turn 2: the agent tries to send again — coalescer must block.
-    h.session.script(
-      scriptTurn({
-        tools: [
-          {
-            name: "send_mesh_message",
-            input: { target: "#3", text: "second reply" },
-          },
-          {
-            name: "report_outcome",
-            input: { decision: "reply", reason: "tried again" },
-          },
-        ],
-        outcome: { decision: "reply", reason: "tried again" },
-      }),
-    );
+describe("M5 coalescer — channel burst budget throttles sustained transmission (PRD §5.4)", () => {
+  it("burst of channel transmits up to capacity is fine; the next is blocked; one refill interval later it unblocks", async () => {
+    // Use a long refill interval so the burst phase drains the bucket
+    // cleanly — the per-event window cadence (WINDOW_CHANNEL ≈ 30 s) would
+    // otherwise straddle the default 60 s refill and let the bucket sneak
+    // a token back mid-burst. The default refill rate is exercised by the
+    // production-wiring regression in test/bridge-refractory.test.ts.
+    const refillMs = 10 * 60 * 1000; // 10 minutes
+    const h = makeHarness({ channelRefillIntervalMs: refillMs });
+    // Use one channel event per turn; the script replies each time. Drive
+    // CAPACITY + 1 turns to drain and overshoot, then advance one refill
+    // interval and drive one more to confirm the unblock.
+    const cap = CHANNEL_BURST_TOKENS_DEFAULT;
+    for (let n = 0; n < cap + 2; n++) {
+      h.session.script(
+        scriptTurn({
+          tools: [
+            {
+              name: "send_mesh_message",
+              input: { target: "#3", text: `reply ${n + 1}` },
+            },
+            { name: "report_outcome", input: { decision: "reply", reason: "answered" } },
+          ],
+          outcome: { decision: "reply", reason: "answered" },
+        }),
+      );
+    }
 
-    h.push(channelEvent(1, 0, "hello channel"));
-    await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
-    await h.flush();
-
-    expect(h.session.turns).toHaveLength(1);
-    expect(h.sendCalls).toEqual([{ target: "#3", text: "first reply" }]);
+    // Burst: CAPACITY transmits all succeed. Drive each turn by pushing an
+    // event and advancing past WINDOW_CHANNEL + 1 s.
+    for (let n = 0; n < cap; n++) {
+      h.push(channelEvent(n + 1, n * 60_000, `hello ${n + 1}`));
+      await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
+      await h.flush();
+    }
+    expect(h.session.turns).toHaveLength(cap);
+    expect(h.sendCalls).toHaveLength(cap);
+    expect(h.sendCalls.map((c) => c.text)).toEqual(
+      Array.from({ length: cap }, (_, i) => `reply ${i + 1}`),
+    );
+    // Bucket is now empty.
     expect(h.canTransmit("channel:3")).toBe(false);
 
-    // A new channel post arrives well within REFRACTORY (120 s).
-    h.push(channelEvent(2, 20_000, "anyone copy"));
+    // (CAPACITY + 1)th transmit attempt — drive another event quickly so the
+    // bucket hasn't refilled. Send must be blocked at the executor seam.
+    h.push(channelEvent(cap + 1, cap * 60_000 + 1_000, "still talking"));
     await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
     await h.flush();
 
-    expect(h.session.turns).toHaveLength(2);
-    // The second turn's send_mesh_message call was refractory-blocked at
-    // the executor seam — sendCalls stays length 1.
-    expect(h.sendCalls).toEqual([{ target: "#3", text: "first reply" }]);
-    const turn2 = h.session.turns[1];
-    const sendCall = turn2?.calls.find((c) => c.name === "send_mesh_message");
-    expect(sendCall?.result?.content).toMatch(/^error: send_mesh_message blocked by refractory/);
+    expect(h.session.turns).toHaveLength(cap + 1);
+    expect(h.sendCalls).toHaveLength(cap); // no new transmit
+    const blockedTurn = h.session.turns[cap];
+    const blockedSend = blockedTurn?.calls.find(
+      (c) => c.name === "send_mesh_message",
+    );
+    expect(blockedSend?.result?.content).toMatch(
+      /^error: send_mesh_message blocked by refractory/,
+    );
+
+    // Wait one full refill interval, then a fresh window — one token should
+    // have refilled, so the next transmit goes through.
+    await advance(h.clock, refillMs);
+    h.push(channelEvent(cap + 2, cap * 60_000 + refillMs + 2_000, "after refill"));
+    await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
+    await h.flush();
+
+    expect(h.session.turns).toHaveLength(cap + 2);
+    expect(h.sendCalls).toHaveLength(cap + 1);
+    const refilledSend = h.session.turns[cap + 1]?.calls.find(
+      (c) => c.name === "send_mesh_message",
+    );
+    expect(refilledSend?.result?.content).not.toMatch(/^error:/);
+    // And the bucket is empty again — one token was just consumed.
+    expect(h.canTransmit("channel:3")).toBe(false);
   });
 });
 
@@ -519,65 +541,68 @@ describe("M5 coalescer — direct messages are not refractory-bound (PRD §5.4 n
 // ---------------------------------------------------------------------------
 
 describe("M5 coalescer — priority lane bypasses the window (PRD §5.5)", () => {
-  it("priority-keyword channel post fires after PRIORITY_WINDOW; refractory is bypassed", async () => {
-    // Channel thread (not DM) because refractory only arms on channels.
-    const h = makeHarness({ priorityKeywords: ["mayday", "emergency"] });
+  it("priority-keyword channel post fires after PRIORITY_WINDOW; bucket is bypassed even when empty", async () => {
+    // Channel thread because the burst budget only applies to channels. We
+    // first drain the bucket with CAPACITY routine transmits, then assert
+    // that a priority message still transmits even though `canTransmit` is
+    // false for non-priority traffic.
+    const cap = CHANNEL_BURST_TOKENS_DEFAULT;
+    // Long refill so the burst phase actually drains the bucket (the
+    // default 60 s would refill mid-burst as the per-event window straddles
+    // each interval). Priority bypass is exercised AT-empty-bucket below.
+    const h = makeHarness({
+      priorityKeywords: ["mayday", "emergency"],
+      channelRefillIntervalMs: 10 * 60 * 1000,
+    });
 
-    // Turn 1: a routine reply that arms refractory on the channel.
+    // CAPACITY routine reply turns to drain the bucket.
+    for (let n = 0; n < cap; n++) {
+      h.session.script(
+        scriptTurn({
+          tools: [
+            { name: "send_mesh_message", input: { target: "#3", text: "ok" } },
+            { name: "report_outcome", input: { decision: "reply", reason: "routine" } },
+          ],
+          outcome: { decision: "reply", reason: "routine" },
+        }),
+      );
+    }
+    // The priority turn that must still transmit.
     h.session.script(
       scriptTurn({
         tools: [
-          {
-            name: "send_mesh_message",
-            input: { target: "#3", text: "ok" },
-          },
-          {
-            name: "report_outcome",
-            input: { decision: "reply", reason: "routine" },
-          },
-        ],
-        outcome: { decision: "reply", reason: "routine" },
-      }),
-    );
-    // Turn 2: the priority window — must still transmit.
-    h.session.script(
-      scriptTurn({
-        tools: [
-          {
-            name: "send_mesh_message",
-            input: { target: "#3", text: "copy your mayday, going hot" },
-          },
-          {
-            name: "report_outcome",
-            input: { decision: "reply", reason: "emergency override" },
-          },
+          { name: "send_mesh_message", input: { target: "#3", text: "copy your mayday, going hot" } },
+          { name: "report_outcome", input: { decision: "reply", reason: "emergency override" } },
         ],
         outcome: { decision: "reply", reason: "emergency override" },
       }),
     );
 
-    // Drive turn 1.
-    h.push(channelEvent(1, 0, "routine question"));
-    await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
-    await h.flush();
-    expect(h.session.turns).toHaveLength(1);
-    expect(h.sendCalls).toEqual([{ target: "#3", text: "ok" }]);
-    // Channel thread is now in refractory.
+    for (let n = 0; n < cap; n++) {
+      h.push(channelEvent(n + 1, n * 60_000, `routine ${n + 1}`));
+      await advance(h.clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
+      await h.flush();
+    }
+    expect(h.session.turns).toHaveLength(cap);
+    // The bucket is now empty (regular traffic would be blocked).
     expect(h.canTransmit("channel:3")).toBe(false);
 
-    // A priority-keyword event arrives during refractory.
-    h.push(channelEvent(2, 32_000, "MAYDAY MAYDAY, taking on water"));
-    // Advance only PRIORITY_WINDOW (3s) — well under WINDOW_CHANNEL (30s).
+    // A priority-keyword event arrives while the bucket is empty.
+    h.push(channelEvent(cap + 1, cap * 60_000 + 1_000, "MAYDAY MAYDAY, taking on water"));
+    // Advance only PRIORITY_WINDOW (3 s) — well under WINDOW_CHANNEL (30 s).
     await advance(h.clock, PRIORITY_WINDOW_DEFAULT_MS + 500);
     await h.flush();
 
     // The turn fired well before WINDOW_CHANNEL would have closed.
-    expect(h.session.turns).toHaveLength(2);
-    // The send went through — priority bypassed refractory.
-    expect(h.sendCalls).toEqual([
-      { target: "#3", text: "ok" },
-      { target: "#3", text: "copy your mayday, going hot" },
-    ]);
+    expect(h.session.turns).toHaveLength(cap + 1);
+    // The send went through — priority bypassed the empty bucket.
+    const prioritySend = h.session.turns[cap]?.calls.find(
+      (c) => c.name === "send_mesh_message",
+    );
+    expect(prioritySend?.result?.content).not.toMatch(/^error:/);
+    expect(h.sendCalls[h.sendCalls.length - 1]?.text).toBe(
+      "copy your mayday, going hot",
+    );
   });
 
   it("priority-keyword DM (no prior refractory) fires after PRIORITY_WINDOW only", async () => {

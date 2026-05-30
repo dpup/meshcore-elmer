@@ -47,7 +47,7 @@
  * - **`ignore`.** Clear the buffer, no transmit, no refractory.
  * - **`reply`.** Clear the buffer; if a `send_mesh_message` was actually
  *   executed during the turn (the coalescer observes the executor seam), arm
- *   refractory on that thread (`refractoryUntil = now + REFRACTORY`).
+ *   the bucket on that thread (`noteTransmit` deducts one token).
  * - **Refractory enforcement.** The coalescer exposes
  *   {@link Coalescer.canTransmit}; the bridge wraps the executor so a
  *   `send_mesh_message` for a thread in refractory returns an error-shaped
@@ -91,8 +91,22 @@ export const WINDOW_CHANNEL_DEFAULT_MS = 30_000;
 export const WINDOW_DIRECTED_DEFAULT_MS = 12_000;
 /** Hard cap from first buffered event in a window (PRD §5.6). */
 export const MAX_WAIT_DEFAULT_MS = 90_000;
-/** Per-thread cooldown after a transmission (PRD §5.6). */
-export const REFRACTORY_DEFAULT_MS = 120_000;
+/**
+ * Per-channel burst budget — how many transmits the bot can make in quick
+ * succession on a public channel before the leaky-bucket throttle engages
+ * (PRD §5.6 reframed: refractory was a single-shot cooldown, but a token
+ * bucket models real airtime sharing more honestly — a back-and-forth burst
+ * is the natural conversation shape; sustained 1-per-second spam is not).
+ */
+export const CHANNEL_BURST_TOKENS_DEFAULT = 3;
+/**
+ * How often one token refills, in injected-clock ms. With the default
+ * 60_000 (1 minute), a fully-drained channel bucket recovers one transmit
+ * per minute and refills to capacity in `BURST_TOKENS × REFILL_INTERVAL`
+ * (3 × 60 s = 3 minutes). Steady-state airtime is capped at one transmit
+ * per minute per channel even when the bot wants to keep talking.
+ */
+export const CHANNEL_REFILL_INTERVAL_DEFAULT_MS = 60_000;
 /** Window for priority-lane events (PRD §5.5, §5.6). */
 export const PRIORITY_WINDOW_DEFAULT_MS = 3_000;
 
@@ -104,8 +118,16 @@ export interface CoalescerTunables {
   windowDirectedMs?: number;
   /** Hard cap from the first buffered event in a window. Default: 90 s. */
   maxWaitMs?: number;
-  /** Per-thread refractory cooldown after a transmission. Default: 120 s. */
-  refractoryMs?: number;
+  /**
+   * Per-channel burst budget — how many transmits in quick succession before
+   * the leaky-bucket throttle engages. Default: {@link CHANNEL_BURST_TOKENS_DEFAULT}.
+   */
+  channelBurstTokens?: number;
+  /**
+   * How often one channel token refills, in injected-clock ms. Default:
+   * {@link CHANNEL_REFILL_INTERVAL_DEFAULT_MS}.
+   */
+  channelRefillIntervalMs?: number;
   /** Window for priority-lane events. Default: 3 s. */
   priorityWindowMs?: number;
   /**
@@ -273,19 +295,22 @@ interface ThreadState {
    */
   priority: boolean;
   /**
-   * Absolute clock time refractory ends, or undefined. Compared against
-   * `clock.now()` at `canTransmit` time; an absent value means free.
+   * Available transmit tokens on this thread (PRD §5.4 reframed). Channels
+   * start at {@link CoalescerTunables.channelBurstTokens} capacity and
+   * decrement on each successful `send_mesh_message`; refill is lazy via
+   * {@link lastTokenRefillAt}. DMs ignore the bucket — they're seeded at
+   * capacity and never decremented, so `canTransmit` is a no-op on them.
    */
-  refractoryUntil?: number;
+  tokens: number;
+  /**
+   * Absolute clock-ms the last token-refill calculation was anchored to.
+   * Lazy refill computes `floor((now - lastTokenRefillAt) / refillInterval)`
+   * tokens to add (capped at capacity), then advances this stamp by the
+   * tokens-added × refillInterval so partial intervals don't accumulate.
+   */
+  lastTokenRefillAt: number;
   /** `true` while a turn driven from this thread is in flight. */
   turnInFlight: boolean;
-  /**
-   * Captured when a turn for this thread starts: did the executor see a
-   * `send_mesh_message` during the turn? The coalescer arms refractory only
-   * if the outcome is `reply` AND a transmit was actually issued. Reset on
-   * the next turn start.
-   */
-  transmittedThisTurn: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +327,10 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const WINDOW_CHANNEL = tun.windowChannelMs ?? WINDOW_CHANNEL_DEFAULT_MS;
   const WINDOW_DIRECTED = tun.windowDirectedMs ?? WINDOW_DIRECTED_DEFAULT_MS;
   const MAX_WAIT = tun.maxWaitMs ?? MAX_WAIT_DEFAULT_MS;
-  const REFRACTORY = tun.refractoryMs ?? REFRACTORY_DEFAULT_MS;
+  const CHANNEL_BURST_TOKENS =
+    tun.channelBurstTokens ?? CHANNEL_BURST_TOKENS_DEFAULT;
+  const CHANNEL_REFILL_INTERVAL =
+    tun.channelRefillIntervalMs ?? CHANNEL_REFILL_INTERVAL_DEFAULT_MS;
   const PRIORITY_WINDOW = tun.priorityWindowMs ?? PRIORITY_WINDOW_DEFAULT_MS;
   const priorityKeywords = (tun.priorityKeywords ?? []).map((k) =>
     k.toLowerCase(),
@@ -328,11 +356,39 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
         buffer: [],
         priority: false,
         turnInFlight: false,
-        transmittedThisTurn: false,
+        // New threads start with a full burst budget. DMs are seeded the
+        // same way for type uniformity; their bucket is never consulted
+        // (`canTransmit` short-circuits non-channel threads) and never
+        // decremented (`noteTransmit` is a no-op on DMs).
+        tokens: CHANNEL_BURST_TOKENS,
+        lastTokenRefillAt: inputs.clock.now(),
       };
       threads.set(key, t);
     }
     return t;
+  };
+
+  /**
+   * Lazy leaky-bucket refill. Computes how many tokens have accrued since
+   * `lastTokenRefillAt` based on `CHANNEL_REFILL_INTERVAL`, adds them to
+   * `t.tokens` (capped at capacity), and advances the anchor stamp by
+   * `addedTokens * CHANNEL_REFILL_INTERVAL` so partial intervals don't
+   * accumulate. A no-op on non-channel threads — they don't have a budget.
+   */
+  const refillChannelTokens = (t: ThreadState): void => {
+    if (!t.key.startsWith("channel:")) return;
+    if (t.tokens >= CHANNEL_BURST_TOKENS) {
+      // Already full — keep the anchor stamp recent so a future drain
+      // doesn't accumulate spurious "credit" from quiet time.
+      t.lastTokenRefillAt = inputs.clock.now();
+      return;
+    }
+    const nowMs = inputs.clock.now();
+    const elapsedMs = nowMs - t.lastTokenRefillAt;
+    if (elapsedMs < CHANNEL_REFILL_INTERVAL) return;
+    const tokensAdded = Math.floor(elapsedMs / CHANNEL_REFILL_INTERVAL);
+    t.tokens = Math.min(CHANNEL_BURST_TOKENS, t.tokens + tokensAdded);
+    t.lastTokenRefillAt += tokensAdded * CHANNEL_REFILL_INTERVAL;
   };
 
   const threadKeyOfEvent = (event: TrafficEvent): string | undefined => {
@@ -515,7 +571,6 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     t.buffer = [];
     t.priority = false;
     t.turnInFlight = true;
-    t.transmittedThisTurn = false;
 
     // Observability hook: one notification per window fire, before runTurn
     // is enqueued onto the chain. Wrapped so a logger throw doesn't block
@@ -573,33 +628,25 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
             armMaxWait(t, nowMs, MAX_WAIT, false);
             // Priority survives a hold so the bypass is preserved.
             t.priority = wasPriority;
-          } else if (decision === "reply") {
-            // Arm refractory iff the executor actually transmitted, AND the
-            // thread is a **channel** thread. PRD §5.4 wording is in terms of
-            // bounding the bot's share of shared LoRa airtime and breaking
-            // bot↔human feedback loops on a public channel. A direct message
-            // is 1-1: there is no shared airtime to bound and the operator
-            // expects the conversation to flow. Silencing DM follow-ups for
-            // 120 s actively breaks the use case (operator addresses the bot,
-            // bot replies once, then everything else gets blocked at the
-            // executor). Channel thread keys start with `channel:` (see
-            // `threadKeyOfEvent`); contact thread keys start with `contact:`.
-            if (t.transmittedThisTurn && t.key.startsWith("channel:")) {
-              t.refractoryUntil = inputs.clock.now() + REFRACTORY;
-            }
           }
-          // `ignore` ⇒ nothing.
+          // `reply` ⇒ nothing extra (the bucket was decremented at send time
+          // in `noteTransmit`; nothing further to arm on the outcome). `ignore`
+          // ⇒ nothing.
         } finally {
           t.turnInFlight = false;
-          t.transmittedThisTurn = false;
           activeTurnKey = undefined;
           activeTurnPriority = false;
-          // GC empty, idle threads to keep the map bounded.
+          // GC empty, idle threads to keep the map bounded. A channel thread
+          // with tokens < capacity is kept around so its bucket can refill
+          // honestly (a free reset on revive would let the bot "cycle" the
+          // bucket by going briefly quiet). Refill lazily first so a thread
+          // whose budget has fully recovered while idle is eligible to GC.
+          refillChannelTokens(t);
           if (
             t.buffer.length === 0 &&
             t.debounceHandle === undefined &&
             t.maxWaitHandle === undefined &&
-            t.refractoryUntil === undefined
+            t.tokens >= CHANNEL_BURST_TOKENS
           ) {
             threads.delete(t.key);
           }
@@ -665,10 +712,14 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const canTransmit = (threadKey: string): boolean => {
     const t = threads.get(threadKey);
     if (t === undefined) return true;
-    // Priority bypasses refractory (PRD §5.5 — "the exception is fast").
+    // DMs (and any other non-channel thread) are exempt — there's no shared
+    // airtime to bound on a 1-1 conversation.
+    if (!t.key.startsWith("channel:")) return true;
+    // Priority bypasses the budget (PRD §5.5 — "the exception is fast").
+    // An emergency must always get through even when the bucket is empty.
     if (activeTurnKey === threadKey && activeTurnPriority) return true;
-    if (t.refractoryUntil === undefined) return true;
-    return inputs.clock.now() >= t.refractoryUntil;
+    refillChannelTokens(t);
+    return t.tokens >= 1;
   };
 
   const currentTurnIsPriority = (): boolean => activeTurnPriority;
@@ -676,7 +727,11 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const noteTransmit = (threadKey: string): void => {
     const t = threads.get(threadKey);
     if (t === undefined) return;
-    t.transmittedThisTurn = true;
+    // DMs aren't budgeted; priority transmits are free (PRD §5.5).
+    if (!t.key.startsWith("channel:")) return;
+    if (activeTurnKey === threadKey && activeTurnPriority) return;
+    refillChannelTokens(t);
+    t.tokens = Math.max(0, t.tokens - 1);
   };
 
   /**

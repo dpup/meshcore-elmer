@@ -1,42 +1,23 @@
 /**
- * Regression test for the M5 refractory-enforcement defect (PRD §5.4).
+ * Regression test for the production-wiring defect (M5) — the executor seam
+ * carries the coalescer's channel-budget gate end-to-end.
  *
- * This test wires the **production** bridge + coalescer exactly the way
- * `src/index.ts` does: the bridge takes the raw executor + the coalescer as
- * `sink`; there is no test-side executor wrap. If the bridge's wiring fails
- * to thread the coalescer's refractory gate through the executor seam (the
- * defect the M5 verifier caught — `BridgeInputs.coalescer` was used only on
- * the fallback trivial-sink path, and the production path with
- * `sink: coalescer` never wrapped the executor), this test fails because
- * the **second** `send_mesh_message` reaches the device after a `reply`
- * just armed refractory.
+ * Originally the M5 verifier caught that `BridgeInputs.coalescer` was used
+ * only on the fallback trivial-sink path; the production path with
+ * `sink: coalescer` never wrapped the executor, so the second
+ * `send_mesh_message` could reach the device after a `reply` had just
+ * spent the bot's per-thread budget. This test wires the bridge + coalescer
+ * exactly the way `src/index.ts` does (raw executor, `sink: coalescer`, no
+ * test-side wrap) and proves the gate still bites.
  *
- * The test drives a **channel** thread (not DM) because refractory only arms
- * on channel threads — PRD §5.4 wording is about bounding the bot's share of
- * shared LoRa airtime and breaking feedback loops on a public channel. DMs
- * are 1-1 (no shared airtime, operator-driven conversation) and are
- * exempted; that case is pinned by the "DMs are not refractory-bound" test
- * in `test/coalescer.test.ts`.
+ * We use a **one-token bucket** via tunables so the regression is sharp —
+ * the first channel transmit drains the bucket, the second must be blocked.
+ * The bucket model itself (3-token burst, 1-token refill per minute) is
+ * tested in `test/coalescer.test.ts`; this test only cares that the wiring
+ * carries the executor wrap.
  *
- * The test drives:
- *
- * 1. A channel post → wait past WINDOW_CHANNEL → the coalescer fires one
- *    turn whose script calls `send_mesh_message` then `report_outcome(reply)`.
- *    Refractory is now armed on `channel:3`.
- * 2. A second channel post → wait past WINDOW_CHANNEL → the coalescer fires
- *    a second turn whose script calls `send_mesh_message` again.
- *
- * Asserts:
- *
- * - The second `send_mesh_message` returns an error-shaped `ToolResult`
- *   prefixed with `"error: send_mesh_message blocked by refractory ..."`.
- * - The sim's `commandLog` records **exactly one** `sendChannelTextMessage`
- *   call — the first reply got through, the second was blocked at the
- *   executor seam and never reached the device.
- *
- * No `wrappedExecutor` / holder pattern: the harness gives the bridge the
- * raw `executor` from `createTools(...)` and the raw `coalescer` from
- * `createCoalescer(...)`. Everything else is the production wiring.
+ * Channel-only by design — DMs are exempt (PRD §5.4 reframed); that case is
+ * pinned by the "DMs are not budgeted" test in `test/coalescer.test.ts`.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -81,7 +62,7 @@ function world() {
   });
 }
 
-/** Two channel posts, the second well inside the refractory window. */
+/** Two channel posts, the second after the first window has fired. */
 function twoChannelPosts(): Scenario {
   return scenario([
     at("1s", {
@@ -90,9 +71,8 @@ function twoChannelPosts(): Scenario {
       channel: 3,
       text: "first ping",
     }),
-    // The second arrives 60s after the first — well under REFRACTORY (120s).
-    // It also arrives after the first window's debounce closes (first
-    // window fires at t ≈ 1s + WINDOW_CHANNEL = 31s).
+    // The second arrives 70 s after the first — after the first window
+    // closes (window fires at t ≈ 1 s + WINDOW_CHANNEL = 31 s).
     at("70s", {
       kind: "channelMessage",
       from: "alice",
@@ -102,7 +82,7 @@ function twoChannelPosts(): Scenario {
   ]);
 }
 
-describe("Bridge + coalescer — production wiring enforces refractory (M5 regression)", () => {
+describe("Bridge + coalescer — production wiring enforces the channel transmit budget (M5 regression)", () => {
   let harness: SimServer | undefined;
   let client: MeshcoreMcpClient | undefined;
   let bridge: Bridge | undefined;
@@ -122,7 +102,7 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     }
   });
 
-  it("a second CHANNEL post within REFRACTORY produces a refractory-blocked send and ONE channel send on the sim", async () => {
+  it("with a 1-token channel budget, the second channel send is blocked at the executor seam and the sim records ONE channel send", async () => {
     harness = await makeSimServer({ world: world(), scenario: twoChannelPosts() });
     const mcp = new MeshcoreMcpClient(harness.clientTransport);
     await mcp.connect();
@@ -141,9 +121,8 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     });
 
     // Two scripted turns. Each tries to send_mesh_message + report reply.
-    // If refractory is enforced at the executor seam, the second turn's
-    // send returns error-shaped; the second `report_outcome(reply)` then
-    // does NOT arm a new refractory (transmittedThisTurn stays false).
+    // With a 1-token budget, turn 1 spends the bucket and turn 2's send
+    // must be blocked at the executor seam.
     const session = new FakeAgentSession([
       scriptTurn({
         tools: [
@@ -168,13 +147,18 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     ]);
 
     // Production wiring: coalescer wraps internally; bridge takes raw
-    // executor + coalescer as `sink`. No test-side executor wrap.
+    // executor + coalescer as `sink`. No test-side executor wrap. We pin
+    // a 1-token bucket so the test is sharp — turn 1 drains, turn 2 blocks.
     const coalescer = createCoalescer({
       session,
       executor,
       buildContext: (event) => buildContextFromEvent(event),
       formatUserMessage: (events) => formatUserMessageWindow(events),
       clock: harness.clock,
+      // Huge refill interval so the second turn lands well before any token
+      // could replenish — the only way the second send goes through is if
+      // the production wiring fails to enforce the gate.
+      tunables: { channelBurstTokens: 1, channelRefillIntervalMs: 60 * 60 * 1000 },
     });
 
     const errors: unknown[] = [];
@@ -199,7 +183,7 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     await harness.flush();
     await bridge.flush();
 
-    // First turn ran; it sent "ack 1" and armed refractory on the channel.
+    // First turn ran; it sent "ack 1" and emptied the 1-token bucket.
     expect(session.turns).toHaveLength(1);
 
     // Advance to the second post (scenario at t=70s) + its window (30s).
@@ -211,7 +195,7 @@ describe("Bridge + coalescer — production wiring enforces refractory (M5 regre
     // Second turn ran — the scripted send_mesh_message was attempted.
     expect(session.turns).toHaveLength(2);
 
-    // --- Assertion 1: second turn's send_mesh_message was refractory-blocked. ---
+    // --- Assertion 1: second turn's send_mesh_message was budget-blocked. ---
     const turn2 = session.turns[1];
     const secondSendCall = turn2?.calls.find(
       (c) => c.name === "send_mesh_message",
