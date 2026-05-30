@@ -42,6 +42,8 @@
  *   can capture it through either path.
  */
 
+import { createHash } from "node:crypto";
+
 import type {
   AdminResult,
   MeshSurvey,
@@ -70,6 +72,7 @@ export const TOOL_NAMES = {
   SEND_MESH_MESSAGE: "send_mesh_message",
   ADMIN_COMMAND: "admin_command",
   JOIN_CHANNEL: "join_channel",
+  JOIN_HASHTAG_CHANNEL: "join_hashtag_channel",
   SET_NODE_PASSWORD: "set_node_password",
   FORGET_NODE_PASSWORD: "forget_node_password",
   REPORT_OUTCOME: "report_outcome",
@@ -138,6 +141,7 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
     sendMeshMessageDef,
     ADMIN_COMMAND_DEF,
     JOIN_CHANNEL_DEF,
+    JOIN_HASHTAG_CHANNEL_DEF,
     SET_NODE_PASSWORD_DEF,
     FORGET_NODE_PASSWORD_DEF,
     REPORT_OUTCOME_DEF,
@@ -166,6 +170,8 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
           return await handleAdminCommand(inputs.mcp, input);
         case TOOL_NAMES.JOIN_CHANNEL:
           return await handleJoinChannel(inputs.mcp, input);
+        case TOOL_NAMES.JOIN_HASHTAG_CHANNEL:
+          return await handleJoinHashtagChannel(inputs.mcp, input);
         case TOOL_NAMES.SET_NODE_PASSWORD:
           return await handleSetNodePassword(inputs.mcp, input);
         case TOOL_NAMES.FORGET_NODE_PASSWORD:
@@ -403,6 +409,41 @@ const JOIN_CHANNEL_DEF: CustomToolDef = {
   },
 };
 
+const JOIN_HASHTAG_CHANNEL_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.JOIN_HASHTAG_CHANNEL,
+  description:
+    "Add a **public hashtag channel** slot to the home radio. Hashtag " +
+    "channels (`#bayarea`, `#Europe`, `#ham`, etc.) have keys *derived " +
+    "deterministically from the channel name* — anyone who knows the " +
+    "name can join, no shared secret required. The bridge computes the " +
+    "key (`first 16 bytes of SHA-256(\"#\" + name)`) and writes the slot. " +
+    "Pass `name` either bare (`bayarea`) or with the `#` prefix " +
+    "(`#bayarea`); both forms produce the same key. Optional `index` " +
+    "picks a specific slot; omit for the next free one. The slot " +
+    "persists on the radio's NVS across bridge restarts. **Use " +
+    "`join_channel` instead when you have a pre-shared secret** for a " +
+    "private channel. Honored only from a verified operator-allowlisted " +
+    "DM or admin-channel post; the bridge rejects this tool from " +
+    "anywhere else and the audit log records every attempt.",
+  input_schema: {
+    type: "object",
+    properties: {
+      name: {
+        type: "string",
+        description:
+          "Channel name with or without the leading `#` (e.g. \"bayarea\" or \"#bayarea\").",
+      },
+      index: {
+        type: "number",
+        description:
+          "Optional slot index; omit to use the next free slot.",
+      },
+    },
+    required: ["name"],
+  },
+};
+
 const SET_NODE_PASSWORD_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.SET_NODE_PASSWORD,
@@ -605,6 +646,44 @@ async function handleJoinChannel(
     content:
       `joined channel index=${result.index} name=${JSON.stringify(result.name)}`,
   };
+}
+
+/**
+ * `join_hashtag_channel` — derive the deterministic key for a public
+ * hashtag channel and add the slot via `meshcore-mcp`'s `set_channel`.
+ * The key is the **first 16 bytes of `SHA-256("#" + name)`** (the
+ * canonical MeshCore hashtag-channel derivation; see
+ * `docs/plans/2026-05-31-trusted-operators.md`). The slot is stored with
+ * the `#`-prefixed display name so the radio reports it the same way
+ * other MeshCore clients display it.
+ */
+async function handleJoinHashtagChannel(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const parsed = parseJoinHashtagChannelInput(input);
+  if (parsed.error !== undefined) return errorResult(parsed.error);
+  const secret = deriveHashtagChannelKey(parsed.name);
+  const result = await mcp.setChannel({
+    name: parsed.name,
+    secret,
+    index: parsed.index,
+  });
+  return {
+    content: `joined hashtag channel index=${result.index} name=${JSON.stringify(result.name)}`,
+  };
+}
+
+/**
+ * Derive a hashtag channel's key — first 16 bytes of SHA-256 over the
+ * `#`-prefixed name. The input is expected to already include the `#`
+ * (the parser normalizes). Output is lowercase hex, 32 chars.
+ */
+function deriveHashtagChannelKey(prefixedName: string): string {
+  return createHash("sha256")
+    .update(prefixedName, "utf8")
+    .digest("hex")
+    .slice(0, 32);
 }
 
 /**
@@ -914,6 +993,50 @@ function parseJoinChannelInput(input: unknown): JoinChannelParse {
   return {
     name: name.trim(),
     secret: trimmedSecret,
+    index: index as number | undefined,
+  };
+}
+
+interface JoinHashtagChannelParse {
+  /** Normalized name, ALWAYS prefixed with a single `#`. */
+  name: string;
+  index?: number;
+  error?: string;
+}
+
+function parseJoinHashtagChannelInput(input: unknown): JoinHashtagChannelParse {
+  const rawName = readProp(input, "name");
+  const index = readProp(input, "index");
+  if (typeof rawName !== "string" || rawName.trim() === "") {
+    return {
+      name: "",
+      error: "`name` is required — the hashtag channel name (with or without `#`)",
+    };
+  }
+  const trimmed = rawName.trim();
+  // Reject double-prefix accidents (`##bayarea`) — operator confusion that
+  // would produce a different derived key from the convention.
+  if (trimmed.startsWith("##")) {
+    return {
+      name: "",
+      error:
+        "`name` must not start with more than one `#` — pass either \"bayarea\" or \"#bayarea\"",
+    };
+  }
+  // Normalize: always prefix with exactly one `#` so the derivation input
+  // and the slot's display name match the MeshCore companion app's form.
+  const normalized = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+  if (
+    index !== undefined &&
+    (typeof index !== "number" || !Number.isInteger(index) || index < 0)
+  ) {
+    return {
+      name: "",
+      error: "`index` must be a non-negative integer when present",
+    };
+  }
+  return {
+    name: normalized,
     index: index as number | undefined,
   };
 }

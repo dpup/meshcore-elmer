@@ -304,9 +304,10 @@ const handleAdminCommand: GatedToolHandler = async (gate) => {
 };
 
 /**
- * Gate `join_channel` (PRD §8.4 extended). The home radio is the only
- * target, so there is no target-allowlist step; everything else mirrors
- * `admin_command`'s §8.6 pipeline:
+ * Build the gate handler for a channel-join tool (`join_channel` for
+ * private channels with a shared secret, `join_hashtag_channel` for
+ * public hashtag channels whose key derives from the name). Both flow
+ * through the same §8.6 pipeline:
  *
  *  1. Resolve turn authority.
  *  2. Pre-decide guard: an agent-supplied `index` that collides with the
@@ -317,54 +318,61 @@ const handleAdminCommand: GatedToolHandler = async (gate) => {
  *  3. `policy.required(homeNode, "config")` — the same config-tier
  *     authority the operator's policy declares for `admin_command` on the
  *     home node (default `operator+confirm` per the §8.6 conservative
- *     home default). Operators expecting M7 confirmation on home config
- *     get it for `join_channel` too.
+ *     home default).
  *  4. `decide` → allow / confirm / reject; rest of flow same as
  *     `admin_command`.
  *
  * Every branch writes one {@link AdminAuditRecord}. Never throws.
+ *
+ * Factored over the tool name so adding a third channel-join verb (e.g.
+ * a future `join_public_channel` for the well-known universal key)
+ * lands as one more registry entry.
  */
-const handleJoinChannel: GatedToolHandler = async (gate) => {
-  const { inputs, resolveOpts, ctx, input } = gate;
-  const resolved = resolveTurnAuthority(ctx, resolveOpts);
-  const baseRec = {
-    ts: 0 as const,
-    targetNode: inputs.homeNodeName,
-    command: TOOL_NAMES.JOIN_CHANNEL,
-    tier: "config" as const,
-    ...authorityFields(resolved),
-    requiredAuthority: inputs.policy.required(inputs.homeNodeName, "config"),
-    trigger: triggerOf(ctx),
-  };
+function makeChannelJoinGate(
+  command: "join_channel" | "join_hashtag_channel",
+): GatedToolHandler {
+  return async (gate) => {
+    const { inputs, resolveOpts, ctx, input } = gate;
+    const resolved = resolveTurnAuthority(ctx, resolveOpts);
+    const baseRec = {
+      ts: 0 as const,
+      targetNode: inputs.homeNodeName,
+      command,
+      tier: "config" as const,
+      ...authorityFields(resolved),
+      requiredAuthority: inputs.policy.required(inputs.homeNodeName, "config"),
+      trigger: triggerOf(ctx),
+    };
 
-  // Pre-decide: reject any request to overwrite the admin channel slot.
-  // The check runs before policy/decide so the audit reason names the
-  // structural violation rather than a generic policy reject.
-  const idx = readNumberProp(input, "index");
-  if (
-    idx !== undefined &&
-    inputs.adminChannelIdx !== undefined &&
-    idx === inputs.adminChannelIdx
-  ) {
-    const reason =
-      `join_channel rejected: cannot overwrite the admin channel slot ` +
-      `(index=${idx}) — operators would lose admin-channel authority`;
-    safeAudit(inputs, {
-      ...baseRec,
-      decision: "rejected",
-      rejectReason: reason,
-      outcome: "rejected",
+    // Pre-decide: reject any request to overwrite the admin channel slot.
+    // The check runs before policy/decide so the audit reason names the
+    // structural violation rather than a generic policy reject.
+    const idx = readNumberProp(input, "index");
+    if (
+      idx !== undefined &&
+      inputs.adminChannelIdx !== undefined &&
+      idx === inputs.adminChannelIdx
+    ) {
+      const reason =
+        `${command} rejected: cannot overwrite the admin channel slot ` +
+        `(index=${idx}) — operators would lose admin-channel authority`;
+      safeAudit(inputs, {
+        ...baseRec,
+        decision: "rejected",
+        rejectReason: reason,
+        outcome: "rejected",
+      });
+      return errorResult(reason);
+    }
+
+    return runGateDecision({
+      gate,
+      resolved,
+      baseRec,
+      errorLabel: command,
     });
-    return errorResult(reason);
-  }
-
-  return runGateDecision({
-    gate,
-    resolved,
-    baseRec,
-    errorLabel: "join_channel",
-  });
-};
+  };
+}
 
 /**
  * Gate `set_node_password` / `forget_node_password` (PRD §8.4 extended,
@@ -465,7 +473,11 @@ function readStringProp(input: unknown, key: string): string | undefined {
 /** Operator-gated tools. Add a new entry to gate a new tool — no switch edit. */
 const GATED_TOOL_HANDLERS: ReadonlyMap<string, GatedToolHandler> = new Map([
   [TOOL_NAMES.ADMIN_COMMAND, handleAdminCommand],
-  [TOOL_NAMES.JOIN_CHANNEL, handleJoinChannel],
+  [TOOL_NAMES.JOIN_CHANNEL, makeChannelJoinGate("join_channel")],
+  [
+    TOOL_NAMES.JOIN_HASHTAG_CHANNEL,
+    makeChannelJoinGate("join_hashtag_channel"),
+  ],
   [TOOL_NAMES.SET_NODE_PASSWORD, makeCredentialGate("set_node_password")],
   [TOOL_NAMES.FORGET_NODE_PASSWORD, makeCredentialGate("forget_node_password")],
 ]);
