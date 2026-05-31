@@ -102,13 +102,15 @@ function logInfo(message: string): void {
 }
 
 /**
- * Cheap matcher for radio-check phrasings on public channels. Examples
- * include "radio check", "anyone copy?", "check check", "anyone hear
- * me?", "QSL?". The agent decides how (or whether) to respond; this
- * just lets the message reach the agent at all.
+ * Cheap matcher for radio-check phrasings on public channels. Examples:
+ * "radio check", "anyone copy?", "check check", "anyone hear me?",
+ * "QSL?", "test", "test test", "testing". The agent decides how
+ * (or whether) to respond; this just lets the message reach the agent
+ * at all. A false positive (e.g. someone literally says "I'll test it
+ * later") just spends one model call — no harm.
  */
 const RADIO_CHECK_RE =
-  /\b(?:radio\s*check|rad(?:io)?\s*chk|check\s+check|anyone\s+(?:hear|copy|there)|anybody\s+(?:hear|copy|there)|qsl\??)\b/i;
+  /\b(?:radio\s*check|rad(?:io)?\s*chk|check\s+check|test(?:ing)?|anyone\s+(?:hear|copy|there)|anybody\s+(?:hear|copy|there)|qsl\??)\b/i;
 
 /**
  * Cheap test for a home-node mention. MeshCore's `@`-mention convention
