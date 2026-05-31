@@ -193,6 +193,54 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     );
   });
 
+  // Regression: `readNumberProp` previously accepted any value with
+  // `typeof v === "number"`, including NaN and ±Infinity. Because
+  // `NaN === N` is always false (and `Infinity === N` is false for any
+  // finite N), the structural admin-slot-overwrite guard was bypassed
+  // when the agent supplied a non-finite index. The request then flowed
+  // through policy/Confirmer; on approval, `mcp.setChannel({index: NaN})`
+  // would have hit the device, where the non-finite value coerces to a
+  // real integer slot and may silently overwrite the admin channel.
+  //
+  // The fix makes `readNumberProp` reject non-finite numbers (return
+  // undefined). The downstream input parser (`parseJoinChannelInput`)
+  // then catches the bad shape and the request is rejected before any
+  // device call. The security property — no device write touches the
+  // admin slot — is what this test pins down.
+  it.each([
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["-Infinity", Number.NEGATIVE_INFINITY],
+  ])(
+    "REJECTS a non-finite index (%s) with no device-side setChannel",
+    async (_label, badIndex) => {
+      wired = await wireProductionStack([OPERATOR_KEY]);
+      const ctx: TurnContext = {
+        kind: "contact",
+        contactKey: OPERATOR_KEY,
+        decryptVerified: true,
+      };
+      const result = await wired.guardedExecutor(
+        "join_channel",
+        {
+          name: "EVIL",
+          secret: SECRET_VALID,
+          index: badIndex,
+        },
+        ctx,
+      );
+      // Request rejected — exact reason may come from the structural
+      // admin-slot guard or the M3 input parser, but the user-visible
+      // payload must be an error.
+      expect(result.content).toMatch(/^error:/);
+      // Critical: no device-side channel write whatsoever.
+      const setCh = wired.harness.sim.commandLog.filter(
+        (c) => c.method === "addChannel" || c.method === "setChannel",
+      );
+      expect(setCh).toHaveLength(0);
+    },
+  );
+
   it("REJECTS a DM from a non-allowlisted contact (audit shows no authority)", async () => {
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = {

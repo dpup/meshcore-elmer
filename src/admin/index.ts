@@ -651,7 +651,12 @@ async function dispatchAndAudit(
 function readNumberProp(input: unknown, key: string): number | undefined {
   if (input === null || typeof input !== "object") return undefined;
   const v = (input as Record<string, unknown>)[key];
-  return typeof v === "number" ? v : undefined;
+  // Reject NaN and ±Infinity: `typeof NaN === "number"` is true, and
+  // `NaN === N` is always false — so without this guard, `index: NaN`
+  // would bypass the admin-slot-overwrite check (which compares idx
+  // against `inputs.adminChannelIdx`) and reach the device layer where
+  // the coerced value may silently overwrite the admin slot.
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
 /** Parsed `admin_command` input + a one-line error string on a bad shape. */
