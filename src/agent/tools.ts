@@ -450,27 +450,20 @@ const SET_NODE_PASSWORD_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.SET_NODE_PASSWORD,
   description:
-    "Persist the login password the bridge will use when logging into " +
-    "`node` for subsequent `admin_command` / remote `get_telemetry` calls. " +
-    "MeshCore nodes have **two credential tiers**: `guest` (read-only — " +
-    "telemetry, status) and `admin` (a superset of guest — also runs " +
-    "state-changing commands like `reboot`, `set-radio`, etc.). The " +
-    "operator picks which password to give you; the bridge cannot tell " +
-    "the two apart and just stores what it's told. So: if the operator " +
-    "gives you a *guest* password you can read telemetry on that node " +
-    "but `admin_command` calls will fail at login; if they give you an " +
-    "*admin* password both read and write work. `password` is the " +
-    "operator-supplied secret (max 256 chars). This is the **bridge's " +
-    "local credential cache** — it does NOT change the node's own " +
-    "password and never transmits on the mesh. The node must already be " +
-    "in the device's contact list (a typo'd name is rejected by the " +
-    "device layer so credentials never land under the wrong key). " +
-    "Overwrites any existing entry. The stored password persists across " +
-    "bridge restarts under `MESHCORE_STATE_DIR`. Honored only from a " +
-    "verified operator-allowlisted DM or admin-channel post on a node " +
-    "the operator's policy authorizes sensitive-tier actions on; the " +
-    "bridge rejects this tool from anywhere else and the audit log " +
-    "records every attempt with the password redacted.",
+    "Persist the login password the bridge uses for `node` (max 256 " +
+    "chars). Bridge-local credential cache only — does NOT change the " +
+    "node's own password and never transmits on the mesh. MeshCore nodes " +
+    "have two tiers: `guest` (read-only — telemetry, status; empty " +
+    "default on most nodes) and `admin` (superset — also runs " +
+    "state-changing commands). The operator picks which to give you; " +
+    "the bridge stores whichever it's told. With a guest password " +
+    "`get_telemetry` works but `admin_command` fails at login; with " +
+    "admin both work. If an operator hits a login failure you can " +
+    "answer \"your stored credential is guest-tier; that command needs " +
+    "admin\". Node must already be in the device's contact list. " +
+    "Overwrites any existing entry. Persists under MESHCORE_STATE_DIR. " +
+    "Honored only on operator-authority turns; audit log redacts the " +
+    "password on every attempt.",
   input_schema: {
     type: "object",
     properties: {

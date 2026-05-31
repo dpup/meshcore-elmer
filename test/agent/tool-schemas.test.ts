@@ -75,8 +75,29 @@ function walk(
   }
 }
 
+/**
+ * The Anthropic API caps custom-tool `description` at 1024 chars. An
+ * over-cap def surfaces as a 400 at agent-creation time (with the offending
+ * index in the error message), which means the bridge fails to boot on a
+ * fresh mint. This regression pins each description ≤ 1024 chars so an
+ * over-eager edit can't get past local lint.
+ */
+const TOOL_DESCRIPTION_MAX_CHARS = 1024;
+
 describe("M3 facade tool schemas — API compatibility (regression)", () => {
   const tools = facadeTools();
+
+  it.each(facadeTools().map((t) => [t.name, t] as const))(
+    "%s: description is ≤ 1024 chars (API cap)",
+    (_name, tool) => {
+      expect(
+        tool.description.length,
+        `tool "${tool.name}" description is ${tool.description.length} ` +
+          `chars; the API rejects >${TOOL_DESCRIPTION_MAX_CHARS}. ` +
+          `Tighten it.`,
+      ).toBeLessThanOrEqual(TOOL_DESCRIPTION_MAX_CHARS);
+    },
+  );
 
   it("ships exactly the twelve facade tools", () => {
     expect(tools.map((t) => t.name).sort()).toEqual(
