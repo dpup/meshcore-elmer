@@ -588,15 +588,34 @@ export function formatUserMessage(event: TrafficEvent): string {
  * the agent is told upfront that messages may not be in arrival order
  * (`window` count header).
  *
- * For a single-event window the output is identical to
+ * For a single-event non-ambient window the output is identical to
  * {@link formatUserMessage} (so single-event windows look the same as M4's
  * trivial sink output, keeping the prompt cache warm for the common case).
  * Multi-event windows prepend a one-line `window events=N` header so the
  * agent knows it's looking at a coalesced burst.
+ *
+ * When `ctx?.ambient === true`, the formatter switches to the **ambient
+ * window** shape: an `ambient window events=N` header so the agent knows
+ * no one addressed it directly, plus per-event `at=<Nm-ago>` relative
+ * timestamps anchored at `nowMs`. The system prompt's "Ambient channel
+ * context" section tells the agent to default to silence on these turns
+ * — the batch is for memory / awareness, not for a response.
  */
 export function formatUserMessageWindow(
   events: readonly TrafficEvent[],
+  ctx?: TurnContext,
+  nowMs?: number,
 ): string {
+  const isAmbient = ctx?.ambient === true && nowMs !== undefined;
+  if (isAmbient) {
+    const parts: string[] = [
+      `ambient window events=${events.length} — no message addressed you directly`,
+    ];
+    for (const e of events) {
+      parts.push(formatUserMessageAmbient(e, nowMs));
+    }
+    return parts.join("\n---\n");
+  }
   if (events.length === 1) {
     const only = events[0];
     if (only !== undefined) return formatUserMessage(only);
@@ -606,4 +625,62 @@ export function formatUserMessageWindow(
     parts.push(formatUserMessage(e));
   }
   return parts.join("\n---\n");
+}
+
+/**
+ * Render a single event for an **ambient** window — same tag shape as
+ * {@link formatUserMessage} except `at=<absolute>` becomes
+ * `at=<Nm-ago>` (relative to `nowMs`). Cheap and stable: the agent
+ * compares relative ages to gauge whether something needs follow-up
+ * without having to do arithmetic on raw timestamps.
+ */
+function formatUserMessageAmbient(
+  event: TrafficEvent,
+  nowMs: number,
+): string {
+  const tags: string[] = [];
+  if (event.kind === "channel") {
+    tags.push(
+      `channel${event.channelIdx !== undefined ? ` #${event.channelIdx}` : ""}`,
+    );
+  } else if (event.kind === "contact") {
+    tags.push("dm");
+  } else {
+    tags.push(event.kind);
+  }
+  if (event.sender !== undefined) tags.push(`from=${event.sender}`);
+  tags.push(`at=${formatRelativeTime(nowMs - event.at)}`);
+  tags.push(`verified=${event.decryptVerified}`);
+  if (event.rssi !== undefined) tags.push(`rssi=${event.rssi}`);
+  if (event.snr !== undefined) tags.push(`snr=${event.snr}`);
+
+  const header = tags.join(" ");
+  const body = event.text ?? "";
+  return body === "" ? header : `${header}\n${body}`;
+}
+
+/**
+ * Compact, human-readable age for an ambient-window event. Coarse units
+ * deliberately — the agent doesn't need millisecond precision; "4m-ago"
+ * is more useful than "243567ms-ago". Buckets:
+ *
+ * - `< 0`  ⇒ `"now"` (clock skew on event.at vs nowMs; defensive).
+ * - `< 60s` ⇒ `"<Ns-ago>"`.
+ * - `< 60m` ⇒ `"<Nm-ago>"`.
+ * - `< 24h` ⇒ `"<Nh-ago>"`.
+ * - else   ⇒ `"<Nd-ago>"`.
+ *
+ * Returned values contain no whitespace so the surrounding `at=<value>`
+ * tag stays parseable as one token.
+ */
+export function formatRelativeTime(deltaMs: number): string {
+  if (deltaMs <= 0) return "now";
+  const seconds = Math.floor(deltaMs / 1000);
+  if (seconds < 60) return `${seconds}s-ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m-ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h-ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d-ago`;
 }

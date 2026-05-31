@@ -45,6 +45,23 @@ const DEFAULT_MODEL = "claude-sonnet-4-6";
 const DEFAULT_MESSAGE_MAX_CHARS = 142;
 
 /**
+ * Default time ceiling on a per-thread passive buffer (15 min). Picked
+ * to bound spend at ~4 ambient turns/hour per prefiltered channel —
+ * comfortable for the most active public channel — while still keeping
+ * the bot's memory of recent activity fresh enough to answer "who's
+ * been talking on Public this hour?" without hours-old gaps. Tunable
+ * via `ELMER_PASSIVE_BUFFER_MS`.
+ */
+const DEFAULT_PASSIVE_BUFFER_MS = 15 * 60_000;
+
+/**
+ * Default count cap on the per-thread passive buffer (30 events). At
+ * ~150 chars/event, 30 events ≈ a 5 KB userMessage — comfortable
+ * inside the prompt budget. Tunable via `ELMER_PASSIVE_BUFFER_MAX_COUNT`.
+ */
+const DEFAULT_PASSIVE_BUFFER_MAX_COUNT = 30;
+
+/**
  * A required-authority level for an admin command tier (PRD §9.1, §8.6). The
  * turn's authority must meet or exceed the tier's requirement; `never` always
  * rejects. The `+` form additionally routes through the confirmation flow (§4.3).
@@ -180,16 +197,20 @@ export interface ElmerConfig {
 
   /**
    * Names of channels the bridge runs a cheap pre-filter on (default
-   * `["Public"]`). On those channels, a window only reaches the agent
-   * when at least one event mentions the home node by name, calls a
-   * radio check ("radio check", "anyone copy?", "check check", etc.),
-   * or hits a priority keyword. After a window does reach the agent OR
-   * the agent transmits on the channel, the prefilter is bypassed for
-   * a sticky open window (5 min) so follow-up context flows through.
+   * `["Public"]`). On those channels, a window reaches the agent
+   * **immediately** only when at least one event mentions the home
+   * node by name, calls a radio check ("radio check", "anyone copy?",
+   * "check check", etc.), or hits a priority keyword. Other windows
+   * are routed into the per-thread **passive buffer** for an ambient
+   * batch — see {@link passiveBuffer} for the time/count ceilings.
+   * After a real turn runs on a thread OR the agent transmits on it,
+   * the prefilter is bypassed for a sticky open window (5 min) so
+   * follow-up context flows straight through unfiltered.
    *
    * Non-listed channels (including hashtag channels and the admin
-   * channel) ALWAYS reach the agent. DMs and autonomous turns ditto.
-   * Pass `[]` to disable the prefilter entirely.
+   * channel) ALWAYS reach the agent immediately. DMs and autonomous
+   * turns ditto. Pass `[]` to disable the prefilter entirely (every
+   * window on every channel fires a real turn).
    *
    * Configured via `ELMER_PREFILTER_CHANNELS` (JSON array of strings).
    * Names are resolved to slot indices at startup by reading
@@ -197,6 +218,28 @@ export interface ElmerConfig {
    * a warning and the prefilter is a no-op on that name.
    */
   prefilterChannels: readonly string[];
+
+  /**
+   * Tunables for the **passive buffer** — the per-thread holding tank
+   * the prefilter routes non-trigger windows into on configured public
+   * channels. The buffer fires one ambient turn (with
+   * `ctx.ambient === true` so the agent defaults to silence per its
+   * system prompt) when either ceiling hits:
+   *
+   * - `ceilingMs` (default 15 min) — measured from the first event of
+   *   the current passive episode. Caps how long the agent's view of a
+   *   public channel can be stale, and bounds spend (max ~4 ambient
+   *   turns/hour per channel).
+   * - `maxCount` (default 30 events) — caps the size of the ambient
+   *   batch's userMessage so a chatty channel doesn't produce one huge
+   *   prompt by sitting on the ceiling.
+   *
+   * Whichever fires first wins. Tuned via `ELMER_PASSIVE_BUFFER_MS`
+   * and `ELMER_PASSIVE_BUFFER_MAX_COUNT`. Lowering `ceilingMs` makes
+   * the bot's awareness fresher at the cost of more agent turns;
+   * raising it saves cost at the cost of stale awareness.
+   */
+  passiveBuffer: { ceilingMs: number; maxCount: number };
 
   /**
    * Hard upper bound (chars) on `send_mesh_message` text. Default `142` —
@@ -548,7 +591,59 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     prefilterChannels: parsePrefilterChannels(
       readVar(env, "ELMER_PREFILTER_CHANNELS"),
     ),
+    passiveBuffer: {
+      ceilingMs: parsePositiveIntMs(
+        readVar(env, "ELMER_PASSIVE_BUFFER_MS"),
+        DEFAULT_PASSIVE_BUFFER_MS,
+        "ELMER_PASSIVE_BUFFER_MS",
+      ),
+      maxCount: parsePositiveIntCount(
+        readVar(env, "ELMER_PASSIVE_BUFFER_MAX_COUNT"),
+        DEFAULT_PASSIVE_BUFFER_MAX_COUNT,
+        "ELMER_PASSIVE_BUFFER_MAX_COUNT",
+      ),
+    },
   };
+}
+
+/**
+ * Generic positive-integer-ms env parser. Used for tunables like
+ * `ELMER_PASSIVE_BUFFER_MS`. Rejects non-integer / non-positive values
+ * with an actionable error citing the env var name and default.
+ */
+function parsePositiveIntMs(
+  raw: string | undefined,
+  fallback: number,
+  varName: string,
+): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(
+      `${varName} must be a positive integer (milliseconds). ` +
+        `Default is ${fallback} ms. Got "${raw}".`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Generic positive-integer-count env parser. Used for `ELMER_PASSIVE_BUFFER_MAX_COUNT`.
+ */
+function parsePositiveIntCount(
+  raw: string | undefined,
+  fallback: number,
+  varName: string,
+): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(
+      `${varName} must be a positive integer (event count). ` +
+        `Default is ${fallback}. Got "${raw}".`,
+    );
+  }
+  return parsed;
 }
 
 /**

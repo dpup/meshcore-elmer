@@ -190,4 +190,44 @@ describe("loadConfig", () => {
       ).toThrow(/ELMER_ADMIN_POLICY/);
     });
   });
+
+  describe("the passive buffer tunables", () => {
+    it("defaults to a 15 min ceiling and 30 event cap when env vars are absent", () => {
+      const cfg = loadConfig({ ...baseEnv });
+      expect(cfg.passiveBuffer.ceilingMs).toBe(15 * 60_000);
+      expect(cfg.passiveBuffer.maxCount).toBe(30);
+    });
+
+    it("honors a custom ELMER_PASSIVE_BUFFER_MS positive integer", () => {
+      const cfg = loadConfig({
+        ...baseEnv,
+        ELMER_PASSIVE_BUFFER_MS: "600000",
+      });
+      expect(cfg.passiveBuffer.ceilingMs).toBe(600_000);
+    });
+
+    it("honors a custom ELMER_PASSIVE_BUFFER_MAX_COUNT positive integer", () => {
+      const cfg = loadConfig({
+        ...baseEnv,
+        ELMER_PASSIVE_BUFFER_MAX_COUNT: "50",
+      });
+      expect(cfg.passiveBuffer.maxCount).toBe(50);
+    });
+
+    it("rejects non-positive / non-integer / non-finite ELMER_PASSIVE_BUFFER_MS", () => {
+      for (const bad of ["0", "-1", "abc", "1.5", "NaN"]) {
+        expect(() =>
+          loadConfig({ ...baseEnv, ELMER_PASSIVE_BUFFER_MS: bad }),
+        ).toThrow(/ELMER_PASSIVE_BUFFER_MS/);
+      }
+    });
+
+    it("rejects non-positive / non-integer ELMER_PASSIVE_BUFFER_MAX_COUNT", () => {
+      for (const bad of ["0", "-5", "abc", "2.5"]) {
+        expect(() =>
+          loadConfig({ ...baseEnv, ELMER_PASSIVE_BUFFER_MAX_COUNT: bad }),
+        ).toThrow(/ELMER_PASSIVE_BUFFER_MAX_COUNT/);
+      }
+    });
+  });
 });

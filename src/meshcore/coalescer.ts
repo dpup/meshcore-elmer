@@ -118,6 +118,27 @@ export const PRIORITY_WINDOW_DEFAULT_MS = 3_000;
  */
 export const PREFILTER_OPEN_WINDOW_DEFAULT_MS = 5 * 60_000;
 
+/**
+ * Default time ceiling on a per-thread passive buffer. When the prefilter
+ * routes a window to passive accumulation (typical: public-channel chatter
+ * that doesn't mention the bot), events sit in the passive buffer until
+ * the ceiling elapses from the first buffered event — at which point the
+ * coalescer fires one ambient turn with the whole batch so the agent
+ * keeps memory of recent activity current. 15 min keeps a hard ceiling
+ * of ~4 ambient turns/hour per channel for cost budgeting.
+ */
+export const PASSIVE_BUFFER_CEILING_DEFAULT_MS = 15 * 60_000;
+
+/**
+ * Default count cap on a per-thread passive buffer. The coalescer fires
+ * the ambient batch whichever of {@link PASSIVE_BUFFER_CEILING_DEFAULT_MS}
+ * or this count cap hits first — so a burst of activity on a public
+ * channel does not produce one huge prompt by waiting the full ceiling
+ * to dump 200 events. 30 events × ~150 chars/event ≈ a 5 KB userMessage,
+ * comfortable inside the prompt budget.
+ */
+export const PASSIVE_BUFFER_MAX_COUNT_DEFAULT = 30;
+
 /** Coalescer tunables. All durations in injected-clock milliseconds. */
 export interface CoalescerTunables {
   /** Trailing debounce for channel events. Default: 30 s. */
@@ -150,7 +171,45 @@ export interface CoalescerTunables {
    * Ignored when no {@link CoalescerInputs.prefilter} is wired.
    */
   prefilterOpenWindowMs?: number;
+  /**
+   * Time ceiling on a per-thread passive buffer; defaults to
+   * {@link PASSIVE_BUFFER_CEILING_DEFAULT_MS} (15 min). Measured from
+   * the **first** event that entered the passive buffer; the buffer
+   * fires no later than `passiveOpenedAt + passiveBufferCeilingMs`.
+   * Ignored when the prefilter never returns `passive`.
+   */
+  passiveBufferCeilingMs?: number;
+  /**
+   * Count cap on the per-thread passive buffer; defaults to
+   * {@link PASSIVE_BUFFER_MAX_COUNT_DEFAULT} (30 events). The passive
+   * buffer flushes whichever ceiling — time or count — hits first, so
+   * a burst on a chatty channel doesn't produce one enormous prompt.
+   */
+  passiveBufferMaxCount?: number;
 }
+
+// ---------------------------------------------------------------------------
+// Prefilter return type
+// ---------------------------------------------------------------------------
+
+/**
+ * What a {@link CoalescerInputs.prefilter} may return for one coalesced
+ * window. Three tagged shapes (see the JSDoc on
+ * {@link CoalescerInputs.prefilter} for the per-case semantics):
+ *
+ * - `undefined` — pass through; the agent runs as normal.
+ * - {@link TurnOutcome} — synthesize this outcome and skip the agent.
+ * - `{ kind: "passive"; reason }` — accumulate into the per-thread passive
+ *   buffer; the agent runs later (one ambient turn per ceiling/cap hit).
+ *
+ * The three shapes are structurally distinguishable: `undefined`, an
+ * object with `decision` (TurnOutcome), or an object with
+ * `kind: "passive"`. No discriminator clash.
+ */
+export type PrefilterDecision =
+  | TurnOutcome
+  | { kind: "passive"; reason: string }
+  | undefined;
 
 // ---------------------------------------------------------------------------
 // Construction inputs
@@ -176,8 +235,20 @@ export interface CoalescerInputs {
    * Render the userMessage text for an assembled window. The coalescer
    * passes every buffered event for the thread, sorted by `at`. The bridge
    * owns the format (PRD §5.2 provenance tags); the coalescer is generic.
+   *
+   * `ctx` carries the §8 admin authority shape for the triggering event,
+   * plus — when the coalescer fires an ambient batch — `ctx.ambient === true`
+   * so the formatter can emit the "no one addressed you directly" header
+   * and switch to relative timestamps. `nowMs` is the injected clock's
+   * reading at fire time; the formatter uses it to compute "N min ago"
+   * for ambient batches. Non-ambient turns may ignore both args (single-
+   * event windows stay byte-identical to the M4 trivial-sink output).
    */
-  formatUserMessage: (events: readonly TrafficEvent[]) => string;
+  formatUserMessage: (
+    events: readonly TrafficEvent[],
+    ctx: TurnContext,
+    nowMs: number,
+  ) => string;
   /** The injected clock — every timer and refractory deadline runs on it. */
   clock: Clock;
   /** Diagnostic hook for a session/SDK throw or an executor failure. */
@@ -210,34 +281,73 @@ export interface CoalescerInputs {
   }) => void;
   /**
    * Optional cheap pre-filter run BEFORE `runTurn` on each fire. When
-   * provided, the coalescer calls it with the assembled window; if it
-   * returns a {@link TurnOutcome}, `runTurn` is skipped and the outcome
-   * is emitted directly (the agent is never invoked). Use cases:
-   * dropping ambient public-channel chatter where no agent decision is
-   * needed.
+   * provided, the coalescer calls it with the assembled window. Three
+   * return shapes:
+   *
+   * - `undefined` ⇒ pass through to the agent (run a normal turn).
+   * - {@link TurnOutcome} ⇒ skip the agent, treat as if the agent
+   *   reported this outcome. Used by tests and by future "hard-drop"
+   *   policies; the production prefilter prefers `passive` over `ignore`
+   *   so the events survive into the next ambient batch.
+   * - `{ kind: "passive"; reason }` ⇒ move the events into a per-thread
+   *   passive buffer. The agent is not invoked on this window. The
+   *   coalescer fires one ambient turn (with `ctx.ambient === true`) when
+   *   the passive buffer's time ceiling
+   *   ({@link CoalescerTunables.passiveBufferCeilingMs}, default 15 min
+   *   from the first buffered event) or count cap
+   *   ({@link CoalescerTunables.passiveBufferMaxCount}, default 30 events)
+   *   is reached, whichever comes first. The buffer also drains into the
+   *   next non-passive turn on the same thread — if a mention or radio
+   *   check arrives during the passive window, the agent sees the ambient
+   *   context plus the trigger together so it has the full thread state
+   *   to respond to.
    *
    * Skipped when:
    * - The window was opened on the priority lane (priority always reaches
    *   the agent).
    * - The thread is within its sticky open window (set on the previous
    *   real-turn run; see {@link ThreadState.prefilterOpenUntil}).
-   *
-   * Returning `undefined` lets the turn through as normal.
    */
   prefilter?: (args: {
     events: readonly TrafficEvent[];
     ctx: TurnContext;
-  }) => TurnOutcome | undefined;
+  }) => PrefilterDecision;
   /**
-   * Optional observability hook fired when {@link prefilter} returns an
-   * outcome and `runTurn` is skipped. Carries the synthesized outcome so
-   * the entrypoint can log "window thread=X → prefiltered: <reason>"
-   * lines. Tests leave it undefined.
+   * Optional observability hook fired when {@link prefilter} returns a
+   * {@link TurnOutcome} and `runTurn` is skipped. Carries the synthesized
+   * outcome so the entrypoint can log "window thread=X → prefiltered:
+   * <reason>" lines. Tests leave it undefined.
    */
   onPrefiltered?: (info: {
     threadKey: string;
     eventCount: number;
     outcome: TurnOutcome;
+  }) => void;
+  /**
+   * Optional observability hook fired when the prefilter returns
+   * `{ kind: "passive" }` and the window is buffered for an ambient
+   * flush. Distinct from {@link onPrefiltered} — that hook fires when an
+   * outcome was synthesized; this one fires when the window is held for
+   * later.
+   */
+  onPassiveBuffered?: (info: {
+    threadKey: string;
+    eventCount: number;
+    bufferSize: number;
+    reason: string;
+  }) => void;
+  /**
+   * Optional observability hook fired when an ambient turn is dispatched
+   * — i.e. the passive buffer's time ceiling or count cap was reached,
+   * or the buffer was drained into a normal turn. Carries the thread key
+   * and the size of the ambient batch.
+   */
+  onAmbientFired?: (info: {
+    threadKey: string;
+    eventCount: number;
+    /** `"ceiling"` (time), `"cap"` (count), or `"drained"` (folded into a
+     * normal turn). */
+    cause: "ceiling" | "cap" | "drained";
   }) => void;
   /** Tunables (PRD §5.6). Defaults applied per-field. */
   tunables?: CoalescerTunables;
@@ -354,8 +464,16 @@ interface ThreadState {
    * tokens-added × refillInterval so partial intervals don't accumulate.
    */
   lastTokenRefillAt: number;
-  /** `true` while a turn driven from this thread is in flight. */
-  turnInFlight: boolean;
+  /**
+   * Count of chain steps enqueued for this thread that have not yet
+   * finished. Incremented synchronously before each `chain.then(...)`
+   * enqueue (`fire` and `firePassive`); decremented in each chain step's
+   * `finally`. GC defers until this hits zero — otherwise a fire-with-
+   * passive-route could synchronously enqueue an ambient turn and then
+   * the fire's own `finally` would GC the thread out from under the
+   * still-pending ambient turn.
+   */
+  pendingChainSteps: number;
   /**
    * Absolute clock-ms until which {@link CoalescerInputs.prefilter} is
    * **skipped** for this thread. Set whenever a real `runTurn` runs (the
@@ -369,6 +487,27 @@ interface ThreadState {
    * value; the check is `now < prefilterOpenUntil`.
    */
   prefilterOpenUntil: number;
+  /**
+   * Per-thread passive buffer — events the prefilter routed to ambient
+   * accumulation. Holds events in `at`-order (each fire snapshot is
+   * appended; sort happens lazily at flush time). The buffer drains
+   * into the next normal turn on the thread (folded into the snapshot)
+   * OR fires its own ambient turn when the time ceiling
+   * (`passiveOpenedAt + passiveBufferCeilingMs`) or count cap
+   * (`passiveBufferMaxCount`) is reached.
+   */
+  passiveBuffer: TrafficEvent[];
+  /**
+   * Absolute clock-ms when the first event entered the current passive
+   * buffer episode (i.e. when the time ceiling started counting).
+   * `undefined` while the passive buffer is empty.
+   */
+  passiveOpenedAt: number | undefined;
+  /**
+   * The scheduled passive-flush timer handle — fires when the time
+   * ceiling elapses. Cleared on drain and on every flush.
+   */
+  passiveHandle?: TimerHandle;
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +531,10 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const PRIORITY_WINDOW = tun.priorityWindowMs ?? PRIORITY_WINDOW_DEFAULT_MS;
   const PREFILTER_OPEN_WINDOW =
     tun.prefilterOpenWindowMs ?? PREFILTER_OPEN_WINDOW_DEFAULT_MS;
+  const PASSIVE_BUFFER_CEILING =
+    tun.passiveBufferCeilingMs ?? PASSIVE_BUFFER_CEILING_DEFAULT_MS;
+  const PASSIVE_BUFFER_MAX_COUNT =
+    tun.passiveBufferMaxCount ?? PASSIVE_BUFFER_MAX_COUNT_DEFAULT;
   const priorityKeywords = (tun.priorityKeywords ?? []).map((k) =>
     k.toLowerCase(),
   );
@@ -443,7 +586,7 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
         key,
         buffer: [],
         priority: false,
-        turnInFlight: false,
+        pendingChainSteps: 0,
         // New threads start with a full burst budget. DMs are seeded the
         // same way for type uniformity; their bucket is never consulted
         // (`canTransmit` short-circuits non-channel threads) and never
@@ -451,6 +594,8 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
         tokens: CHANNEL_BURST_TOKENS,
         lastTokenRefillAt: inputs.clock.now(),
         prefilterOpenUntil: 0,
+        passiveBuffer: [],
+        passiveOpenedAt: undefined,
       };
       threads.set(key, t);
     }
@@ -685,38 +830,192 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   };
 
   /**
-   * Fire the thread's open window: cancel timers, assemble the userMessage
-   * from a sorted snapshot, build the {@link TurnContext}, and chain a
-   * `runTurn` onto the global serialization chain.
+   * `true` iff the thread has no pending state — buffer empty, no live
+   * timers, full bucket, sticky window elapsed, and no passive buffer or
+   * passive timer. Used by every chain-step `finally` to decide whether
+   * to GC the thread. Centralizing the predicate keeps the GC condition
+   * consistent across `fire`, `firePassive`, and `runAutonomousTurn`.
+   */
+  const threadIsIdle = (t: ThreadState): boolean =>
+    t.buffer.length === 0 &&
+    t.debounceHandle === undefined &&
+    t.maxWaitHandle === undefined &&
+    t.tokens >= CHANNEL_BURST_TOKENS &&
+    t.prefilterOpenUntil <= inputs.clock.now() &&
+    t.passiveBuffer.length === 0 &&
+    t.passiveHandle === undefined &&
+    t.pendingChainSteps === 0;
+
+  /**
+   * Arm (or re-arm) the passive-buffer ceiling timer. Fires
+   * {@link firePassive} with `cause: "ceiling"` at
+   * `passiveOpenedAt + PASSIVE_BUFFER_CEILING`. No-op if
+   * `t.passiveOpenedAt` is undefined.
+   */
+  const armPassiveTimer = (t: ThreadState): void => {
+    if (t.passiveHandle !== undefined) {
+      inputs.clock.clearTimeout(t.passiveHandle);
+      t.passiveHandle = undefined;
+    }
+    if (t.passiveOpenedAt === undefined) return;
+    const deadline = t.passiveOpenedAt + PASSIVE_BUFFER_CEILING;
+    const remaining = Math.max(0, deadline - inputs.clock.now());
+    t.passiveHandle = inputs.clock.setTimeout(() => {
+      t.passiveHandle = undefined;
+      firePassive(t, "ceiling");
+    }, remaining);
+  };
+
+  /**
+   * Append `events` to the thread's passive buffer and arm the ceiling
+   * timer on the first event of a fresh passive episode. If the count
+   * cap is reached, fire the ambient batch immediately instead of
+   * waiting for the ceiling. Fires the {@link CoalescerInputs.onPassiveBuffered}
+   * observability hook for the batch that was added.
+   */
+  const addToPassiveBuffer = (
+    t: ThreadState,
+    events: readonly TrafficEvent[],
+    reason: string,
+  ): void => {
+    if (events.length === 0) return;
+    const wasFresh = t.passiveOpenedAt === undefined;
+    if (wasFresh) {
+      t.passiveOpenedAt = inputs.clock.now();
+    }
+    for (const e of events) {
+      t.passiveBuffer.push(e);
+    }
+    if (wasFresh) {
+      armPassiveTimer(t);
+    }
+    if (inputs.onPassiveBuffered !== undefined) {
+      try {
+        inputs.onPassiveBuffered({
+          threadKey: t.key,
+          eventCount: events.length,
+          bufferSize: t.passiveBuffer.length,
+          reason,
+        });
+      } catch (err) {
+        safeOnError(err);
+      }
+    }
+    if (t.passiveBuffer.length >= PASSIVE_BUFFER_MAX_COUNT) {
+      firePassive(t, "cap");
+    }
+  };
+
+  /**
+   * Fire an ambient turn — the passive buffer's time ceiling elapsed or
+   * its count cap was reached. Snapshots the passive buffer, clears the
+   * passive state, builds an ambient {@link TurnContext}
+   * (`ctx.ambient === true`), and chains a `runTurn` onto the global
+   * serialization chain.
    *
-   * No-op if the thread has no buffered events (defensive: a max-wait
-   * could race a debounce; whichever fires first wins, the other becomes a
-   * no-op).
+   * Distinct from {@link fire}: there is no prefilter check (ambient is
+   * the result of the prefilter, not subject to it), no sticky-window
+   * mutation (the bot saw the channel but no one addressed it; future
+   * messages should still flow through the prefilter), no priority
+   * upgrade. The agent sees `ctx.ambient === true` and defaults to
+   * silence per the system prompt's ambient-context rules.
+   *
+   * No-op if the passive buffer is empty.
+   */
+  const firePassive = (
+    t: ThreadState,
+    cause: "ceiling" | "cap",
+  ): void => {
+    if (t.passiveHandle !== undefined) {
+      inputs.clock.clearTimeout(t.passiveHandle);
+      t.passiveHandle = undefined;
+    }
+    if (t.passiveBuffer.length === 0) {
+      t.passiveOpenedAt = undefined;
+      return;
+    }
+    const snapshot = t.passiveBuffer.slice().sort((a, b) => a.at - b.at);
+    const passiveCount = snapshot.length;
+    t.passiveBuffer = [];
+    t.passiveOpenedAt = undefined;
+    const trigger = snapshot[snapshot.length - 1];
+    if (trigger === undefined) return;
+    const baseCtx = inputs.buildContext(trigger);
+    const ctx: TurnContext = { ...baseCtx, ambient: true };
+
+    if (inputs.onAmbientFired !== undefined) {
+      try {
+        inputs.onAmbientFired({
+          threadKey: t.key,
+          eventCount: passiveCount,
+          cause,
+        });
+      } catch (err) {
+        safeOnError(err);
+      }
+    }
+
+    t.pendingChainSteps += 1;
+    chain = chain.then(async () => {
+      activeTurnKey = t.key;
+      activeTurnPriority = false;
+      try {
+        const userMessage = inputs.formatUserMessage(
+          snapshot,
+          ctx,
+          inputs.clock.now(),
+        );
+        await inputs.session.runTurn(userMessage, ctx, wrappedExecutor);
+      } catch (err) {
+        safeOnError(err);
+      } finally {
+        t.pendingChainSteps -= 1;
+        activeTurnKey = undefined;
+        activeTurnPriority = false;
+        refillChannelTokens(t);
+        if (threadIsIdle(t)) {
+          threads.delete(t.key);
+        }
+      }
+    });
+  };
+
+  /**
+   * Fire the thread's open window: cancel timers, build the
+   * {@link TurnContext}, and chain a `runTurn` onto the global
+   * serialization chain. The userMessage is rendered **inside** the
+   * chain step so it can include any passive buffer that gets drained
+   * into this turn.
+   *
+   * Three branches inside the chain step, determined by the prefilter:
+   *
+   * 1. Prefilter returns a {@link TurnOutcome} ⇒ outcome is recorded
+   *    (typically `ignore`), agent is not invoked.
+   * 2. Prefilter returns `{ kind: "passive" }` ⇒ snapshot is moved into
+   *    the passive buffer for a later ambient flush; agent is not
+   *    invoked on this window.
+   * 3. Prefilter returns `undefined` (or is skipped due to sticky-open
+   *    or priority) ⇒ any accumulated passive buffer is drained into
+   *    the snapshot (so the agent sees ambient context + trigger
+   *    together) and `runTurn` runs on the merged effective snapshot.
+   *
+   * No-op if the thread has no buffered events.
    */
   const fire = (t: ThreadState): void => {
     cancelTimers(t);
     if (t.buffer.length === 0) {
       return;
     }
-    // Snapshot the buffer so a parallel `push` mid-turn into the same
-    // thread doesn't get sucked into this window. Sort by `at` for the
-    // out-of-order tolerance contract (PRD §5.2).
     const snapshot = t.buffer.slice().sort((a, b) => a.at - b.at);
     const trigger = snapshot[snapshot.length - 1];
     if (trigger === undefined) return;
     const ctx = inputs.buildContext(trigger);
-    const userMessage = inputs.formatUserMessage(snapshot);
     const wasPriority = t.priority;
 
-    // Clear pre-fire state — the buffer belongs to the in-flight turn.
-    // `hold` will re-buffer; `ignore`/`reply` leave it cleared.
     t.buffer = [];
     t.priority = false;
-    t.turnInFlight = true;
+    t.pendingChainSteps += 1;
 
-    // Observability hook: one notification per window fire, before runTurn
-    // is enqueued onto the chain. Wrapped so a logger throw doesn't block
-    // the dispatch.
     if (inputs.onTurnFired !== undefined) {
       try {
         inputs.onTurnFired({
@@ -733,29 +1032,39 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
       activeTurnKey = t.key;
       activeTurnPriority = wasPriority;
       let outcome: TurnOutcome | null = null;
+      let routedToPassive = false;
+      let effectiveSnapshot: TrafficEvent[] = snapshot;
 
-      // Prefilter check — skipped on priority windows (priority always
-      // reaches the agent) and while the thread is in its sticky open
-      // window (set after a previous real turn).
-      const nowMs = inputs.clock.now();
-      const stickyOpen = t.prefilterOpenUntil > nowMs;
+      const nowMs0 = inputs.clock.now();
+      const stickyOpen = t.prefilterOpenUntil > nowMs0;
       const shouldPrefilter =
         inputs.prefilter !== undefined && !wasPriority && !stickyOpen;
+
       if (shouldPrefilter && inputs.prefilter !== undefined) {
         try {
           const filtered = inputs.prefilter({ events: snapshot, ctx });
           if (filtered !== undefined) {
-            outcome = filtered;
-            if (inputs.onPrefiltered !== undefined) {
-              try {
-                inputs.onPrefiltered({
-                  threadKey: t.key,
-                  eventCount: snapshot.length,
-                  outcome: filtered,
-                });
-              } catch (err) {
-                safeOnError(err);
+            if ("decision" in filtered) {
+              // TurnOutcome — drop with the synthesized outcome.
+              outcome = filtered;
+              if (inputs.onPrefiltered !== undefined) {
+                try {
+                  inputs.onPrefiltered({
+                    threadKey: t.key,
+                    eventCount: snapshot.length,
+                    outcome: filtered,
+                  });
+                } catch (err) {
+                  safeOnError(err);
+                }
               }
+            } else {
+              // { kind: "passive" } — accumulate; the agent will see this
+              // batch later (either folded into the next non-passive turn
+              // on this thread, or as an ambient flush when the ceiling
+              // or cap is reached).
+              addToPassiveBuffer(t, snapshot, filtered.reason);
+              routedToPassive = true;
             }
           }
         } catch (err) {
@@ -765,86 +1074,82 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
         }
       }
 
+      // If we're going to invoke the agent, drain any accumulated
+      // passive buffer into the snapshot so the agent sees the ambient
+      // context plus the trigger together.
+      if (
+        !routedToPassive &&
+        outcome === null &&
+        t.passiveBuffer.length > 0
+      ) {
+        const passive = t.passiveBuffer.slice();
+        const passiveCount = passive.length;
+        t.passiveBuffer = [];
+        t.passiveOpenedAt = undefined;
+        if (t.passiveHandle !== undefined) {
+          inputs.clock.clearTimeout(t.passiveHandle);
+          t.passiveHandle = undefined;
+        }
+        effectiveSnapshot = passive.concat(snapshot).sort((a, b) => a.at - b.at);
+        if (inputs.onAmbientFired !== undefined) {
+          try {
+            inputs.onAmbientFired({
+              threadKey: t.key,
+              eventCount: passiveCount,
+              cause: "drained",
+            });
+          } catch (err) {
+            safeOnError(err);
+          }
+        }
+      }
+
       try {
-        if (outcome === null) {
+        if (outcome === null && !routedToPassive) {
+          const userMessage = inputs.formatUserMessage(
+            effectiveSnapshot,
+            ctx,
+            inputs.clock.now(),
+          );
           const result = await inputs.session.runTurn(
             userMessage,
             ctx,
             wrappedExecutor,
           );
           outcome = result.outcome;
-          // A real turn ran — open the sticky window so follow-ups on
-          // this thread bypass the prefilter and reach the agent. The
-          // agent considered this thread; future context likely matters.
           t.prefilterOpenUntil = inputs.clock.now() + PREFILTER_OPEN_WINDOW;
         }
       } catch (err) {
         safeOnError(err);
       } finally {
-        // Resolve the outcome → policy mapping in one place. The session
-        // may have terminated without a `report_outcome` (degenerate path);
-        // treat as `ignore` so a missing outcome cannot starve a thread.
         const decision = outcome?.decision ?? "ignore";
         try {
           if (decision === "hold") {
-            // Re-arm: keep cleared state's buffer? No — `hold` means more
-            // is coming and the *just-fired* events PLUS any pending should
-            // both be considered next time. The brief: "keep the buffer,
-            // restart the debounce timer, keep the original max-wait
-            // deadline". So we re-buffer the snapshot the turn ran on, then
-            // re-arm debounce; max-wait deadline survives.
-            t.buffer = snapshot.concat(t.buffer);
+            // Re-buffer the effective snapshot (including any drained
+            // passive events) so the next fire considers the full
+            // context. `hold` from an ambient-drain turn keeps the
+            // ambient events visible to the next fire — they re-enter
+            // t.buffer and may be re-routed to passive on the next
+            // prefilter pass, which is correct.
+            t.buffer = effectiveSnapshot.concat(t.buffer);
             const nowMs = inputs.clock.now();
-            // Use the debounce window of the originating context (kind), or
-            // the priority debounce if this was a priority turn — though
-            // a hold on a priority window is uncommon, the cap stays.
             const debounceMs = wasPriority
               ? PRIORITY_WINDOW
               : ctx.kind === "channel"
                 ? WINDOW_CHANNEL
                 : WINDOW_DIRECTED;
             armDebounce(t, debounceMs);
-            // Re-arm max-wait against the original deadline (do not reset).
             armMaxWait(t, nowMs, MAX_WAIT, false);
-            // Priority survives a hold so the bypass is preserved.
             t.priority = wasPriority;
           }
-          // `reply` ⇒ nothing extra (the bucket was decremented at send time
-          // in `noteTransmit`; nothing further to arm on the outcome). `ignore`
-          // ⇒ nothing.
         } catch (err) {
-          // `armDebounce` / `armMaxWait` call into `inputs.clock.setTimeout`,
-          // which is operator-supplied. A disposed clock, a `SimClock` at its
-          // tick limit, or a custom Clock that panics can throw synchronously.
-          // If we let that throw escape, it rejects the global serialization
-          // chain promise and every subsequent `fire()` /
-          // `runAutonomousTurn()` enqueue becomes a dead callback — the
-          // bridge silently freezes. Route through `safeOnError` instead so
-          // the failure is observable but the chain stays alive. The thread
-          // simply won't be re-armed; the next `push` on this thread will
-          // re-arm fresh.
           safeOnError(err);
         } finally {
-          t.turnInFlight = false;
+          t.pendingChainSteps -= 1;
           activeTurnKey = undefined;
           activeTurnPriority = false;
-          // GC empty, idle threads to keep the map bounded. A channel thread
-          // with tokens < capacity is kept around so its bucket can refill
-          // honestly (a free reset on revive would let the bot "cycle" the
-          // bucket by going briefly quiet). Threads whose prefilter sticky
-          // open window has not yet elapsed are also kept — the whole point
-          // of sticky is that follow-up activity skips the prefilter, and
-          // losing the timestamp through GC would defeat it. Refill lazily
-          // first so a thread whose budget has fully recovered while idle
-          // is eligible to GC.
           refillChannelTokens(t);
-          if (
-            t.buffer.length === 0 &&
-            t.debounceHandle === undefined &&
-            t.maxWaitHandle === undefined &&
-            t.tokens >= CHANNEL_BURST_TOKENS &&
-            t.prefilterOpenUntil <= inputs.clock.now()
-          ) {
+          if (threadIsIdle(t)) {
             threads.delete(t.key);
           }
         }

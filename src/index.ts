@@ -146,9 +146,17 @@ function hasPriorityKeyword(text: string, keywords: readonly string[]): boolean 
  *
  * On a configured channel, the window reaches the agent when ANY event
  * matches a home-node mention OR a radio-check pattern OR a priority
- * keyword. Otherwise the prefilter returns
- * `{decision:"ignore", reason:"prefiltered: …"}` and the agent is
- * never invoked.
+ * keyword. Otherwise the prefilter returns `{ kind: "passive" }` and
+ * the coalescer routes the events into the per-thread passive buffer
+ * — accumulated for a single ambient flush when the time ceiling
+ * (`ELMER_PASSIVE_BUFFER_MS`, default 15 min) or count cap
+ * (`ELMER_PASSIVE_BUFFER_MAX_COUNT`, default 30) hits, OR drained into
+ * the next non-passive turn on the thread. The agent still sees the
+ * traffic — just batched, with relative timestamps and an "ambient,
+ * no one addressed you directly" header. That keeps the bot's
+ * awareness of public-channel activity current (operators can ask
+ * "who's been talking on Public?" hours later) without paying for one
+ * agent inference per message.
  */
 function buildBridgePrefilter(args: {
   homeNodeName: string;
@@ -157,7 +165,7 @@ function buildBridgePrefilter(args: {
 }): (params: {
   events: readonly import("@dpup/meshcore-mcp").TrafficEvent[];
   ctx: import("./agent/session.js").TurnContext;
-}) => import("./agent/session.js").TurnOutcome | undefined {
+}) => import("./meshcore/coalescer.js").PrefilterDecision {
   const { homeNodeName, prefilterChannelIdxSet, priorityKeywords } = args;
   return ({ events, ctx }) => {
     if (ctx.kind !== "channel") return undefined;
@@ -171,9 +179,9 @@ function buildBridgePrefilter(args: {
       if (hasPriorityKeyword(text, priorityKeywords)) return undefined;
     }
     return {
-      decision: "ignore",
+      kind: "passive",
       reason:
-        "prefiltered: public-channel window had no home-node mention, radio check, or priority keyword",
+        "no home-node mention, radio check, or priority keyword — buffering for ambient batch",
     };
   };
 }
@@ -993,7 +1001,8 @@ export async function main(): Promise<BootHandles> {
     // on `src/confirm.ts`.
     executor: guardedExecutor,
     buildContext: (event) => buildContextFromEvent(event),
-    formatUserMessage: (events) => formatUserMessageWindow(events),
+    formatUserMessage: (events, ctx, nowMs) =>
+      formatUserMessageWindow(events, ctx, nowMs),
     clock,
     onError: (err) => {
       logError("coalescer turn error", err);
@@ -1041,7 +1050,25 @@ export async function main(): Promise<BootHandles> {
       const line = formatToolResult(name, input, result, refractoryBlocked);
       if (line !== "") logInfo(line);
     },
-    tunables: { priorityKeywords },
+    // Observability: one line per window the prefilter routed to passive.
+    onPassiveBuffered: ({ threadKey, eventCount, bufferSize, reason }) => {
+      logInfo(
+        `window thread=${threadKey} events=${eventCount} → passive ` +
+          `(buffered=${bufferSize}; ${reason})`,
+      );
+    },
+    // Observability: one line per ambient turn fired (passive ceiling/cap
+    // reached, or passive buffer drained into a regular turn).
+    onAmbientFired: ({ threadKey, eventCount, cause }) => {
+      logInfo(
+        `ambient thread=${threadKey} events=${eventCount} cause=${cause}`,
+      );
+    },
+    tunables: {
+      priorityKeywords,
+      passiveBufferCeilingMs: config.passiveBuffer.ceilingMs,
+      passiveBufferMaxCount: config.passiveBuffer.maxCount,
+    },
   });
 
   // M6: construct the scheduled-check supervisor — periodic autonomous

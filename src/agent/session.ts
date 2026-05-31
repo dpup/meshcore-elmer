@@ -73,6 +73,22 @@ export interface TurnContext {
   contactKey?: string;
   /** Whether the triggering frame was decrypt-verified — required for operator authority. */
   decryptVerified?: boolean;
+  /**
+   * Set by the coalescer when this turn is a **passive-buffer flush** (the
+   * channel was prefilter-eligible, no immediate trigger fired, the time or
+   * count ceiling on the passive buffer hit). The turn carries ambient
+   * channel context for the agent's awareness — no operator addressed the
+   * bot directly. The system prompt's "Ambient channel context" section
+   * tells the agent to default to silence on these turns and respond only
+   * if something was legitimately missed.
+   *
+   * Distinct from `autonomous` turns: autonomous turns have no triggering
+   * messages and run on a supervisor cadence; ambient turns carry buffered
+   * mesh messages but no implicit ask. The §8 admin gate is unaffected
+   * (ambient channel turns carry no operator authority either way, same as
+   * any non-admin-channel post).
+   */
+  ambient?: boolean;
 }
 
 /**
