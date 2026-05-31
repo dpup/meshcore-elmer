@@ -408,6 +408,34 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   /** Whether the active turn was opened on the priority lane. */
   let activeTurnPriority = false;
 
+  /**
+   * Route an error through the operator-supplied `onError` hook, swallowing
+   * any throw from the hook itself.
+   *
+   * Every site that surfaces an error from inside the per-session chain step
+   * (or the dispatch path that feeds it) must go through this helper. If the
+   * hook throws and we let it escape, it rejects the global serialization
+   * chain promise — and from that moment on, every subsequent
+   * `chain.then(async () => {...})` enqueued by `fire()` and
+   * `runAutonomousTurn()` becomes a dead callback. The bridge silently
+   * freezes: no inbound coalesced turn ever runs, no scheduled check-in
+   * ever runs, and there is no observable signal that anything is wrong.
+   *
+   * Dropping the inner throw is strictly less bad than a wedged bridge.
+   * `onError` is a best-effort observability seam (a logger, a metric
+   * counter); a closed file descriptor or a downed metric backend must not
+   * be allowed to take the agent offline.
+   */
+  const safeOnError = (err: unknown): void => {
+    if (inputs.onError === undefined) return;
+    try {
+      inputs.onError(err);
+    } catch {
+      // Swallow — see comment above. A throwing onError must not reject
+      // the chain.
+    }
+  };
+
   const ensureThread = (key: string): ThreadState => {
     let t = threads.get(key);
     if (t === undefined) {
@@ -568,7 +596,7 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     try {
       inputs.onToolResult(info);
     } catch (err) {
-      if (inputs.onError !== undefined) inputs.onError(err);
+      safeOnError(err);
     }
   };
 
@@ -644,7 +672,7 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
           isPriority: wasPriority,
         });
       } catch (err) {
-        if (inputs.onError !== undefined) inputs.onError(err);
+        safeOnError(err);
       }
     }
 
@@ -673,14 +701,14 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
                   outcome: filtered,
                 });
               } catch (err) {
-                if (inputs.onError !== undefined) inputs.onError(err);
+                safeOnError(err);
               }
             }
           }
         } catch (err) {
           // A throwing prefilter MUST NOT block the turn — fall through
           // to runTurn as if no filter existed.
-          if (inputs.onError !== undefined) inputs.onError(err);
+          safeOnError(err);
         }
       }
 
@@ -698,7 +726,7 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
           t.prefilterOpenUntil = inputs.clock.now() + PREFILTER_OPEN_WINDOW;
         }
       } catch (err) {
-        if (inputs.onError !== undefined) inputs.onError(err);
+        safeOnError(err);
       } finally {
         // Resolve the outcome → policy mapping in one place. The session
         // may have terminated without a `report_outcome` (degenerate path);
@@ -731,6 +759,18 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
           // `reply` ⇒ nothing extra (the bucket was decremented at send time
           // in `noteTransmit`; nothing further to arm on the outcome). `ignore`
           // ⇒ nothing.
+        } catch (err) {
+          // `armDebounce` / `armMaxWait` call into `inputs.clock.setTimeout`,
+          // which is operator-supplied. A disposed clock, a `SimClock` at its
+          // tick limit, or a custom Clock that panics can throw synchronously.
+          // If we let that throw escape, it rejects the global serialization
+          // chain promise and every subsequent `fire()` /
+          // `runAutonomousTurn()` enqueue becomes a dead callback — the
+          // bridge silently freezes. Route through `safeOnError` instead so
+          // the failure is observable but the chain stays alive. The thread
+          // simply won't be re-armed; the next `push` on this thread will
+          // re-arm fresh.
+          safeOnError(err);
         } finally {
           t.turnInFlight = false;
           activeTurnKey = undefined;
@@ -872,7 +912,7 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
       try {
         await inputs.session.runTurn(userMessage, ctx, wrappedExecutor);
       } catch (err) {
-        if (inputs.onError !== undefined) inputs.onError(err);
+        safeOnError(err);
       }
     });
     return chain;
