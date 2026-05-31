@@ -204,9 +204,8 @@ const GET_NODE_STATUS_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_NODE_STATUS,
   description:
-    "Diagnostic snapshot of the home node — name, role, last-heard, radio config, " +
-    "battery and stats where reported. Read-only, no airtime. Call before " +
-    "answering an operator's question about the home node.",
+    "Health snapshot of the home node (name, role, radio config, battery, " +
+    "uptime, last-heard). Read-only, no airtime.",
   input_schema: {
     type: "object",
     properties: {},
@@ -217,9 +216,9 @@ const GET_CONTACTS_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_CONTACTS,
   description:
-    "Survey the mesh — the home node plus the known contact roster with " +
-    "last-heard times. Read-only, no airtime. Useful for spotting a quiet node " +
-    "or resolving a name to a key.",
+    "List the home node and the known contact roster with last-heard " +
+    "times. Useful to resolve a name to a key, or to spot a quiet node. " +
+    "Read-only, no airtime.",
   input_schema: {
     type: "object",
     properties: {},
@@ -230,15 +229,12 @@ const GET_CHANNELS_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_CHANNELS,
   description:
-    "Enumerate the channel slots configured on the home radio (slot index + " +
-    "display name only). Read-only, no airtime. Use this to answer " +
-    "questions about what channels the bridge knows, to confirm a name " +
-    "matches a slot, or to verify whether the admin channel resolved at " +
-    "startup. **The bridge intentionally never exposes channel secrets " +
-    "through this tool** — even on an operator-DM turn the secret is " +
-    "stripped before the result is summarized. If an operator needs to " +
-    "provision a private channel they don't already share with you, ask " +
-    "them to DM the secret to you and use `join_channel`.",
+    "List the channel slots configured on the home radio: slot index + " +
+    "display name. Secrets are never returned. Use to answer \"what " +
+    "channels do I know?\" or to check whether a named channel is " +
+    "already configured. To add a channel, see `join_channel` (private, " +
+    "shared secret) or `join_hashtag_channel` (public, key derived from " +
+    "the name). Read-only, no airtime.",
   input_schema: {
     type: "object",
     properties: {},
@@ -249,10 +245,12 @@ const GET_RECENT_ACTIVITY_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_RECENT_ACTIVITY,
   description:
-    "Recent verified mesh traffic (contact and channel messages) the bridge has " +
-    "retained. Pass `since` as a relative duration (e.g. `\"30m\"`) or an ISO " +
-    "timestamp to window the result; omit it to read the full retained log. " +
-    "Read-only, no airtime.",
+    "Recent verified mesh traffic (channel + DM messages) with per-frame " +
+    "rssi / snr / direction when present. Pass `since` as a relative " +
+    "duration (`\"30m\"`, `\"2h\"`) or an ISO timestamp; omit for the " +
+    "full retained log. This is where link-quality data lives — use it " +
+    "for \"what's my signal?\" questions, not `get_telemetry`. Read-only, " +
+    "no airtime.",
   input_schema: {
     type: "object",
     properties: {
@@ -269,17 +267,11 @@ const GET_TELEMETRY_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_TELEMETRY,
   description:
-    "Health snapshot of a single remote contact node (battery, uptime, " +
-    "radio config, tx queue, last-heard). Read-only — requires only the " +
-    "node's **guest** credential (the empty default `\"\"` covers most " +
-    "nodes); admin is not needed for telemetry reads. Queries the remote " +
-    "node directly: it consumes airtime and times out if the node is " +
-    "offline or out of range. Returns no link-quality data: RSSI/SNR are " +
-    "per-frame attributes, not node attributes; for link quality between " +
-    "a contact and home, read `get_recent_activity` and look at the " +
-    "`rssi` / `snr` fields on the contact's most recent inbound events. " +
-    "Use `get_telemetry` for battery / uptime / radio config; do NOT use " +
-    "it to answer \"what's my signal?\".",
+    "Per-node health snapshot of a remote contact: battery, uptime, " +
+    "radio config, tx queue, last-heard. Queries the remote node " +
+    "directly — consumes airtime and times out when the node is " +
+    "unreachable. Returns no link-quality data; for RSSI / SNR see " +
+    "`get_recent_activity`.",
   input_schema: {
     type: "object",
     properties: {
@@ -301,24 +293,21 @@ const GET_TELEMETRY_DEF: CustomToolDef = {
  */
 function buildSendMeshMessageDef(messageMaxChars: number): CustomToolDef {
   const capClause = Number.isFinite(messageMaxChars)
-    ? `\`text\` is the message body — capped at ${messageMaxChars} characters ` +
-      `(matches the MeshCore mobile client; a longer text is rejected by the ` +
-      `bridge with an error rather than landing as a silent device timeout, ` +
-      `so keep messages tight).`
-    : "`text` is the message body — keep it short; longer texts risk silent " +
-      "device timeouts.";
+    ? `\`text\` is capped at ${messageMaxChars} characters; over-cap calls ` +
+      "return an error, so trim before sending."
+    : "`text` should be short; long messages risk silent timeouts on the wire.";
   const textCapClause = Number.isFinite(messageMaxChars)
-    ? `The message text to transmit (max ${messageMaxChars} characters).`
-    : "The message text to transmit (keep short — long texts time out).";
+    ? `The message text (max ${messageMaxChars} characters).`
+    : "The message text (keep short).";
   return {
     type: "custom",
     name: TOOL_NAMES.SEND_MESH_MESSAGE,
     description:
-      `Transmit a short text message on the mesh. \`target\` is a contact ` +
-      `(name or hex public-key prefix) or a channel (\`#name\`, \`#index\`, ` +
-      `or a bare numeric index). ${capClause} Set \`confirm: true\` to wait ` +
-      `for a delivery ack on a direct-message send (no-op for channels). ` +
-      `Consumes shared airtime — only call when a reply has earned its place.`,
+      `Transmit a text message on the mesh. \`target\` is a contact (name ` +
+      `or hex public-key prefix) or a channel (\`#name\`, \`#index\`, or a ` +
+      `bare numeric index). ${capClause} Set \`confirm: true\` to wait for ` +
+      `a delivery ack on a DM (no-op for channels). Consumes shared airtime ` +
+      `— only send when a reply is warranted.`,
     input_schema: {
       type: "object",
       properties: {
@@ -346,12 +335,12 @@ const ADMIN_COMMAND_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.ADMIN_COMMAND,
   description:
-    "Run one administrative command on a node. `target_node` is the home node " +
-    "or an allowlisted remote (name or hex prefix). `command` is one of the " +
-    "device layer's enumerated admin commands. `params` is the per-command " +
-    "param object. Set `dryRun: true` for a preview without contacting the " +
-    "device. State-changing commands are honored only when the triggering " +
-    "window came from the designated admin channel — the bridge enforces this.",
+    "Run one administrative command on a node. `target_node` is the home " +
+    "node or a remote (name or hex prefix). `command` is one of MeshCore's " +
+    "admin commands (e.g. `reboot`, `set-radio`, `set-tx-power`); the " +
+    "error message lists valid names if you guess wrong. `params` is the " +
+    "per-command param object. Set `dryRun: true` for a preview without " +
+    "contacting the device.",
   input_schema: {
     type: "object",
     properties: {
@@ -367,11 +356,11 @@ const ADMIN_COMMAND_DEF: CustomToolDef = {
       },
       params: {
         type: "object",
-        description: "Per-command params; see the device layer's command catalogue.",
+        description: "Per-command params.",
       },
       dryRun: {
         type: "boolean",
-        description: "If true, return a synthesized preview without contacting the device.",
+        description: "If true, return a preview without contacting the device.",
       },
     },
     required: ["target_node", "command"],
@@ -382,14 +371,11 @@ const JOIN_CHANNEL_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.JOIN_CHANNEL,
   description:
-    "Add a private channel slot to the home radio so the bridge can decrypt " +
-    "traffic on it. `name` is the human label (e.g. \"SIERRA\"); `secret` is " +
-    "the 32-hex-character shared key the operator provided. Optional `index` " +
-    "picks a specific slot; omit for the next free one. The slot persists " +
-    "on the radio's NVS across bridge restarts. Honored only from a verified " +
-    "operator-allowlisted DM or an admin-channel post (PRD §8.4 extended); " +
-    "the bridge rejects this tool from anywhere else and the audit log " +
-    "records every attempt.",
+    "Add a private channel to the home radio. `name` is the channel " +
+    "label; `secret` is the 32-hex-character shared key. Optional `index` " +
+    "picks a slot; omit for the next free one. Use when the operator " +
+    "hands you a secret; for public `#hashtag` channels use " +
+    "`join_hashtag_channel` instead.",
   input_schema: {
     type: "object",
     properties: {
@@ -415,19 +401,12 @@ const JOIN_HASHTAG_CHANNEL_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.JOIN_HASHTAG_CHANNEL,
   description:
-    "Add a **public hashtag channel** slot to the home radio. Hashtag " +
-    "channels (`#bayarea`, `#Europe`, `#ham`, etc.) have keys *derived " +
-    "deterministically from the channel name* — anyone who knows the " +
-    "name can join, no shared secret required. The bridge computes the " +
-    "key (`first 16 bytes of SHA-256(\"#\" + name)`) and writes the slot. " +
-    "Pass `name` either bare (`bayarea`) or with the `#` prefix " +
-    "(`#bayarea`); both forms produce the same key. Optional `index` " +
-    "picks a specific slot; omit for the next free one. The slot " +
-    "persists on the radio's NVS across bridge restarts. **Use " +
-    "`join_channel` instead when you have a pre-shared secret** for a " +
-    "private channel. Honored only from a verified operator-allowlisted " +
-    "DM or admin-channel post; the bridge rejects this tool from " +
-    "anywhere else and the audit log records every attempt.",
+    "Add a public hashtag channel to the home radio (e.g. `#bayarea`, " +
+    "`#Europe`). No secret needed — keys derive from the name. Pass " +
+    "`name` with or without the `#` prefix; both forms produce the same " +
+    "channel. Optional `index` picks a slot; omit for the next free " +
+    "one. For private channels with a shared secret use `join_channel` " +
+    "instead.",
   input_schema: {
     type: "object",
     properties: {
@@ -450,20 +429,15 @@ const SET_NODE_PASSWORD_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.SET_NODE_PASSWORD,
   description:
-    "Persist the login password the bridge uses for `node` (max 256 " +
-    "chars). Bridge-local credential cache only — does NOT change the " +
-    "node's own password and never transmits on the mesh. MeshCore nodes " +
-    "have two tiers: `guest` (read-only — telemetry, status; empty " +
-    "default on most nodes) and `admin` (superset — also runs " +
-    "state-changing commands). The operator picks which to give you; " +
-    "the bridge stores whichever it's told. With a guest password " +
-    "`get_telemetry` works but `admin_command` fails at login; with " +
-    "admin both work. If an operator hits a login failure you can " +
-    "answer \"your stored credential is guest-tier; that command needs " +
-    "admin\". Node must already be in the device's contact list. " +
-    "Overwrites any existing entry. Persists under MESHCORE_STATE_DIR. " +
-    "Honored only on operator-authority turns; audit log redacts the " +
-    "password on every attempt.",
+    "Remember the login password used to access `node` (max 256 chars). " +
+    "Does NOT change the node's own password; nothing transmits on the " +
+    "mesh. MeshCore has two tiers: `guest` (read-only — telemetry, " +
+    "status) and `admin` (also runs state-changing commands like " +
+    "`reboot`). The operator picks which to give; you can't tell them " +
+    "apart. With a guest password `get_telemetry` works but " +
+    "`admin_command` fails at login; with admin both work — useful when " +
+    "diagnosing login failures. Node must already be in the contact " +
+    "list. Overwrites any existing entry.",
   input_schema: {
     type: "object",
     properties: {
@@ -474,8 +448,7 @@ const SET_NODE_PASSWORD_DEF: CustomToolDef = {
       },
       password: {
         type: "string",
-        description:
-          "Admin login password the bridge should use for this node (max 256 chars).",
+        description: "Login password for this node (max 256 chars).",
       },
     },
     required: ["node", "password"],
@@ -486,14 +459,9 @@ const FORGET_NODE_PASSWORD_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.FORGET_NODE_PASSWORD,
   description:
-    "Remove the bridge's stored admin login password for `node`. " +
-    "Subsequent `admin_command` / remote `get_telemetry` calls against " +
-    "that node fall back to the environment-default credential (the guest " +
-    "password unless the operator pre-configured `MESHCORE_LOGIN_PASSWORD` " +
-    "/ `MESHCORE_NODE_PASSWORDS`). No-op when no entry existed — the end " +
-    "state is the same either way. Same authority gate as `set_node_" +
-    "password`: honored only from a verified operator-allowlisted DM or " +
-    "admin-channel post on a node the operator's policy authorizes.",
+    "Drop the stored login password for `node`. Subsequent calls fall " +
+    "back to the device's default credential. No-op when nothing was " +
+    "stored.",
   input_schema: {
     type: "object",
     properties: {
@@ -511,20 +479,20 @@ const REPORT_OUTCOME_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.REPORT_OUTCOME,
   description:
-    "Required terminator — call exactly once at the end of every turn with the " +
-    "decision (`reply`, `ignore`, or `hold`) and a one-line reason. Bridge-" +
-    "internal; never transmits.",
+    "Required terminator — call exactly once at the end of every turn " +
+    "with the decision (`reply`, `ignore`, or `hold`) and a one-line " +
+    "reason. Does not transmit.",
   input_schema: {
     type: "object",
     properties: {
       decision: {
         type: "string",
         enum: ["reply", "ignore", "hold"],
-        description: "The turn decision (PRD §5.3).",
+        description: "The turn decision.",
       },
       reason: {
         type: "string",
-        description: "A one-line justification used for audit and tuning.",
+        description: "A one-line justification.",
       },
     },
     required: ["decision", "reason"],
