@@ -20,13 +20,14 @@
  *
  * The file is plain JSON (operator-readable) and is written with mode `0o600`
  * because the session id is the credential that lets a reattach pick up the
- * agent's memory of the network (PRD §10). A malformed file is **fatal** at
- * startup — silently discarding a stale id risks orphaning a paid-for cloud
- * resource and minting a duplicate on top of it; the operator should `rm` it
- * or fix the JSON explicitly.
+ * agent's memory of the network (PRD §10). Writes are atomic (see
+ * `writeState`), so a crash mid-write cannot leave a partial file. A
+ * malformed file is **fatal** at startup — silently discarding a stale id
+ * risks orphaning a paid-for cloud resource and minting a duplicate on top of
+ * it; the operator should fix the JSON explicitly.
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 /**
  * The persisted bridge state. Every field is optional — first-run mints
@@ -84,9 +85,31 @@ export function readState(path: string): BridgeState {
 /**
  * Write `state` to `path` as pretty JSON with a trailing newline, owner-only
  * permissions (`0o600`). Idempotent across calls with the same content.
+ *
+ * The write is **atomic**: we write to `${path}.tmp` and then `renameSync`
+ * onto `path`. On POSIX local filesystems `rename` is atomic and replaces an
+ * existing destination, so a crash, OOM-kill, or concurrent boot can never
+ * leave a partial JSON file that would make the next `readState` throw.
+ *
+ * Platform note: on Windows `renameSync` may fail when `path` already exists.
+ * The bridge's deployment target is Linux containers (and dev macOS), so we
+ * don't add a fallback.
  */
 export function writeState(path: string, state: BridgeState): void {
-  writeFileSync(path, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  try {
+    renameSync(tmp, path);
+  } catch (err) {
+    // Best-effort cleanup on a rename failure (e.g. cross-filesystem — but
+    // the state file should always be on the same volume as its `.tmp`).
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 }
 
 /** Has every load-bearing id present? Used by callers as an idempotency guard. */
