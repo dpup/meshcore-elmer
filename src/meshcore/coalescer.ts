@@ -110,6 +110,14 @@ export const CHANNEL_REFILL_INTERVAL_DEFAULT_MS = 60_000;
 /** Window for priority-lane events (PRD §5.5, §5.6). */
 export const PRIORITY_WINDOW_DEFAULT_MS = 3_000;
 
+/**
+ * Default sticky-open duration after a real turn runs on a thread. While
+ * a thread is in its open window, {@link CoalescerInputs.prefilter} is
+ * skipped — follow-up messages flow straight to the agent so it can
+ * see the conversation's continuation.
+ */
+export const PREFILTER_OPEN_WINDOW_DEFAULT_MS = 5 * 60_000;
+
 /** Coalescer tunables. All durations in injected-clock milliseconds. */
 export interface CoalescerTunables {
   /** Trailing debounce for channel events. Default: 30 s. */
@@ -136,6 +144,12 @@ export interface CoalescerTunables {
    * via `ELMER_PRIORITY_KEYWORDS` (PRD §15 question 7; entrypoint).
    */
   priorityKeywords?: readonly string[];
+  /**
+   * How long the prefilter is bypassed on a thread after a real turn
+   * runs. Defaults to {@link PREFILTER_OPEN_WINDOW_DEFAULT_MS} (5 min).
+   * Ignored when no {@link CoalescerInputs.prefilter} is wired.
+   */
+  prefilterOpenWindowMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +207,37 @@ export interface CoalescerInputs {
     result: ToolResult;
     /** `true` when the coalescer's refractory wrap short-circuited the call. */
     refractoryBlocked: boolean;
+  }) => void;
+  /**
+   * Optional cheap pre-filter run BEFORE `runTurn` on each fire. When
+   * provided, the coalescer calls it with the assembled window; if it
+   * returns a {@link TurnOutcome}, `runTurn` is skipped and the outcome
+   * is emitted directly (the agent is never invoked). Use cases:
+   * dropping ambient public-channel chatter where no agent decision is
+   * needed.
+   *
+   * Skipped when:
+   * - The window was opened on the priority lane (priority always reaches
+   *   the agent).
+   * - The thread is within its sticky open window (set on the previous
+   *   real-turn run; see {@link ThreadState.prefilterOpenUntil}).
+   *
+   * Returning `undefined` lets the turn through as normal.
+   */
+  prefilter?: (args: {
+    events: readonly TrafficEvent[];
+    ctx: TurnContext;
+  }) => TurnOutcome | undefined;
+  /**
+   * Optional observability hook fired when {@link prefilter} returns an
+   * outcome and `runTurn` is skipped. Carries the synthesized outcome so
+   * the entrypoint can log "window thread=X → prefiltered: <reason>"
+   * lines. Tests leave it undefined.
+   */
+  onPrefiltered?: (info: {
+    threadKey: string;
+    eventCount: number;
+    outcome: TurnOutcome;
   }) => void;
   /** Tunables (PRD §5.6). Defaults applied per-field. */
   tunables?: CoalescerTunables;
@@ -311,6 +356,19 @@ interface ThreadState {
   lastTokenRefillAt: number;
   /** `true` while a turn driven from this thread is in flight. */
   turnInFlight: boolean;
+  /**
+   * Absolute clock-ms until which {@link CoalescerInputs.prefilter} is
+   * **skipped** for this thread. Set whenever a real `runTurn` runs (the
+   * agent considered the thread, future messages might change its mind)
+   * or whenever the agent transmits on the thread (operators may reply
+   * back). Lets follow-up messages span the same conversation context
+   * without the prefilter dropping them.
+   *
+   * Defaults to `0` (epoch) — every fresh thread is subject to the
+   * prefilter on its first window. `0` is a sentinel "always elapsed"
+   * value; the check is `now < prefilterOpenUntil`.
+   */
+  prefilterOpenUntil: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +390,8 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const CHANNEL_REFILL_INTERVAL =
     tun.channelRefillIntervalMs ?? CHANNEL_REFILL_INTERVAL_DEFAULT_MS;
   const PRIORITY_WINDOW = tun.priorityWindowMs ?? PRIORITY_WINDOW_DEFAULT_MS;
+  const PREFILTER_OPEN_WINDOW =
+    tun.prefilterOpenWindowMs ?? PREFILTER_OPEN_WINDOW_DEFAULT_MS;
   const priorityKeywords = (tun.priorityKeywords ?? []).map((k) =>
     k.toLowerCase(),
   );
@@ -362,6 +422,7 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
         // decremented (`noteTransmit` is a no-op on DMs).
         tokens: CHANNEL_BURST_TOKENS,
         lastTokenRefillAt: inputs.clock.now(),
+        prefilterOpenUntil: 0,
       };
       threads.set(key, t);
     }
@@ -591,13 +652,51 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
       activeTurnKey = t.key;
       activeTurnPriority = wasPriority;
       let outcome: TurnOutcome | null = null;
+
+      // Prefilter check — skipped on priority windows (priority always
+      // reaches the agent) and while the thread is in its sticky open
+      // window (set after a previous real turn).
+      const nowMs = inputs.clock.now();
+      const stickyOpen = t.prefilterOpenUntil > nowMs;
+      const shouldPrefilter =
+        inputs.prefilter !== undefined && !wasPriority && !stickyOpen;
+      if (shouldPrefilter && inputs.prefilter !== undefined) {
+        try {
+          const filtered = inputs.prefilter({ events: snapshot, ctx });
+          if (filtered !== undefined) {
+            outcome = filtered;
+            if (inputs.onPrefiltered !== undefined) {
+              try {
+                inputs.onPrefiltered({
+                  threadKey: t.key,
+                  eventCount: snapshot.length,
+                  outcome: filtered,
+                });
+              } catch (err) {
+                if (inputs.onError !== undefined) inputs.onError(err);
+              }
+            }
+          }
+        } catch (err) {
+          // A throwing prefilter MUST NOT block the turn — fall through
+          // to runTurn as if no filter existed.
+          if (inputs.onError !== undefined) inputs.onError(err);
+        }
+      }
+
       try {
-        const result = await inputs.session.runTurn(
-          userMessage,
-          ctx,
-          wrappedExecutor,
-        );
-        outcome = result.outcome;
+        if (outcome === null) {
+          const result = await inputs.session.runTurn(
+            userMessage,
+            ctx,
+            wrappedExecutor,
+          );
+          outcome = result.outcome;
+          // A real turn ran — open the sticky window so follow-ups on
+          // this thread bypass the prefilter and reach the agent. The
+          // agent considered this thread; future context likely matters.
+          t.prefilterOpenUntil = inputs.clock.now() + PREFILTER_OPEN_WINDOW;
+        }
       } catch (err) {
         if (inputs.onError !== undefined) inputs.onError(err);
       } finally {
@@ -639,14 +738,19 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
           // GC empty, idle threads to keep the map bounded. A channel thread
           // with tokens < capacity is kept around so its bucket can refill
           // honestly (a free reset on revive would let the bot "cycle" the
-          // bucket by going briefly quiet). Refill lazily first so a thread
-          // whose budget has fully recovered while idle is eligible to GC.
+          // bucket by going briefly quiet). Threads whose prefilter sticky
+          // open window has not yet elapsed are also kept — the whole point
+          // of sticky is that follow-up activity skips the prefilter, and
+          // losing the timestamp through GC would defeat it. Refill lazily
+          // first so a thread whose budget has fully recovered while idle
+          // is eligible to GC.
           refillChannelTokens(t);
           if (
             t.buffer.length === 0 &&
             t.debounceHandle === undefined &&
             t.maxWaitHandle === undefined &&
-            t.tokens >= CHANNEL_BURST_TOKENS
+            t.tokens >= CHANNEL_BURST_TOKENS &&
+            t.prefilterOpenUntil <= inputs.clock.now()
           ) {
             threads.delete(t.key);
           }
@@ -727,6 +831,12 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const noteTransmit = (threadKey: string): void => {
     const t = threads.get(threadKey);
     if (t === undefined) return;
+    // Successful transmission ⇒ refresh the prefilter open window — when
+    // the bot replies on a thread, operators may reply back; the
+    // follow-up should reach the agent unfiltered. Applies to DMs too
+    // (which the prefilter doesn't run on today but might in future) so
+    // the semantic is consistent.
+    t.prefilterOpenUntil = inputs.clock.now() + PREFILTER_OPEN_WINDOW;
     // DMs aren't budgeted; priority transmits are free (PRD §5.5).
     if (!t.key.startsWith("channel:")) return;
     if (activeTurnKey === threadKey && activeTurnPriority) return;

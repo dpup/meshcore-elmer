@@ -179,6 +179,26 @@ export interface ElmerConfig {
   broadcastOnBoot: boolean;
 
   /**
+   * Names of channels the bridge runs a cheap pre-filter on (default
+   * `["Public"]`). On those channels, a window only reaches the agent
+   * when at least one event mentions the home node by name, calls a
+   * radio check ("radio check", "anyone copy?", "check check", etc.),
+   * or hits a priority keyword. After a window does reach the agent OR
+   * the agent transmits on the channel, the prefilter is bypassed for
+   * a sticky open window (5 min) so follow-up context flows through.
+   *
+   * Non-listed channels (including hashtag channels and the admin
+   * channel) ALWAYS reach the agent. DMs and autonomous turns ditto.
+   * Pass `[]` to disable the prefilter entirely.
+   *
+   * Configured via `ELMER_PREFILTER_CHANNELS` (JSON array of strings).
+   * Names are resolved to slot indices at startup by reading
+   * `meshcore://channels`. A configured name that doesn't resolve logs
+   * a warning and the prefilter is a no-op on that name.
+   */
+  prefilterChannels: readonly string[];
+
+  /**
    * Hard upper bound (chars) on `send_mesh_message` text. Default `142` —
    * the same cap the MeshCore mobile client enforces, derived from the
    * single-frame DM payload on the conservative SF11/SF12 envelope after
@@ -448,6 +468,11 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   `send_mesh_message` text. Default `142` (the MeshCore mobile client's
  *   cap). Over-limit sends are rejected at the bridge with an actionable
  *   error instead of landing as a silent device timeout.
+ * - `ELMER_PREFILTER_CHANNELS` — JSON array of channel names the cheap
+ *   pre-filter applies to. Default `["Public"]`. Windows on those
+ *   channels only reach the agent when an event mentions the home node,
+ *   calls a radio check, or hits a priority keyword. Pass `[]` to
+ *   disable the prefilter.
  *
  * @throws {ConfigError} On any invalid/missing config, with an actionable
  *   message naming the offending var.
@@ -520,7 +545,44 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     messageMaxChars: parseMessageMaxChars(
       readVar(env, "ELMER_MESSAGE_MAX_CHARS"),
     ),
+    prefilterChannels: parsePrefilterChannels(
+      readVar(env, "ELMER_PREFILTER_CHANNELS"),
+    ),
   };
+}
+
+/**
+ * Parse `ELMER_PREFILTER_CHANNELS` — JSON array of channel names. Absent
+ * ⇒ `["Public"]` (the universal MeshCore public channel where ambient
+ * chatter typically lives). Pass `[]` to disable. Malformed JSON
+ * surfaces a {@link ConfigError} naming the bad var.
+ */
+function parsePrefilterChannels(raw: string | undefined): readonly string[] {
+  if (raw === undefined) return ["Public"];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(
+      `ELMER_PREFILTER_CHANNELS must be valid JSON (an array of channel name strings): ${detail}.`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new ConfigError(
+      "ELMER_PREFILTER_CHANNELS must be a JSON array of channel name strings.",
+    );
+  }
+  const out: string[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new ConfigError(
+        "ELMER_PREFILTER_CHANNELS entries must be non-empty channel name strings.",
+      );
+    }
+    out.push(entry.trim());
+  }
+  return out;
 }
 
 /**

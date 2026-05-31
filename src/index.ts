@@ -102,6 +102,80 @@ function logInfo(message: string): void {
 }
 
 /**
+ * Cheap matcher for radio-check phrasings on public channels. Examples
+ * include "radio check", "anyone copy?", "check check", "anyone hear
+ * me?", "QSL?". The agent decides how (or whether) to respond; this
+ * just lets the message reach the agent at all.
+ */
+const RADIO_CHECK_RE =
+  /\b(?:radio\s*check|rad(?:io)?\s*chk|check\s+check|anyone\s+(?:hear|copy|there)|anybody\s+(?:hear|copy|there)|qsl\??)\b/i;
+
+/**
+ * Cheap test for a home-node mention. MeshCore's `@`-mention convention
+ * is `@Name` (bare) or `@[Name with spaces]` (bracketed),
+ * case-insensitive. We match both forms against the home node name.
+ */
+function mentionsHomeNode(text: string, homeNodeName: string): boolean {
+  const target = homeNodeName.trim();
+  if (target === "") return false;
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // `@Name` (bare; trailing word-boundary not strictly available with
+  // unicode names) and `@[Name]` (bracketed).
+  const re = new RegExp(`@\\[?\\s*${escaped}\\s*\\]?`, "i");
+  return re.test(text);
+}
+
+/** Cheap test for any priority keyword appearing in the message text. */
+function hasPriorityKeyword(text: string, keywords: readonly string[]): boolean {
+  if (keywords.length === 0) return false;
+  const lc = text.toLowerCase();
+  for (const kw of keywords) {
+    const k = kw.toLowerCase().trim();
+    if (k !== "" && lc.includes(k)) return true;
+  }
+  return false;
+}
+
+/**
+ * Build the bridge's prefilter. Applies only to channel turns on
+ * configured slots; non-listed channels (admin, hashtag, …), DMs, and
+ * autonomous turns pass through unfiltered.
+ *
+ * On a configured channel, the window reaches the agent when ANY event
+ * matches a home-node mention OR a radio-check pattern OR a priority
+ * keyword. Otherwise the prefilter returns
+ * `{decision:"ignore", reason:"prefiltered: …"}` and the agent is
+ * never invoked.
+ */
+function buildBridgePrefilter(args: {
+  homeNodeName: string;
+  prefilterChannelIdxSet: ReadonlySet<number>;
+  priorityKeywords: readonly string[];
+}): (params: {
+  events: readonly import("@dpup/meshcore-mcp").TrafficEvent[];
+  ctx: import("./agent/session.js").TurnContext;
+}) => import("./agent/session.js").TurnOutcome | undefined {
+  const { homeNodeName, prefilterChannelIdxSet, priorityKeywords } = args;
+  return ({ events, ctx }) => {
+    if (ctx.kind !== "channel") return undefined;
+    if (ctx.channelIdx === undefined) return undefined;
+    if (!prefilterChannelIdxSet.has(ctx.channelIdx)) return undefined;
+    for (const e of events) {
+      const text = e.text ?? "";
+      if (text === "") continue;
+      if (mentionsHomeNode(text, homeNodeName)) return undefined;
+      if (RADIO_CHECK_RE.test(text)) return undefined;
+      if (hasPriorityKeyword(text, priorityKeywords)) return undefined;
+    }
+    return {
+      decision: "ignore",
+      reason:
+        "prefiltered: public-channel window had no home-node mention, radio check, or priority keyword",
+    };
+  };
+}
+
+/**
  * Brief protocol shown to the agent in the memory-store mount's
  * `instructions` field (auto-injected into the system prompt). The
  * full protocol — episode shape, tag taxonomy, write/recall/close
@@ -638,6 +712,7 @@ export async function main(): Promise<BootHandles> {
   // misconfiguration — the §15 admin-channel question is still open and
   // an early ops mistake should not kill the bot.
   let adminChannelIdx: number | undefined;
+  let prefilterChannelIdxSet: ReadonlySet<number> = new Set();
   try {
     const channels = await mcp.getChannels();
     // Diagnostic line per slot: fingerprint by default; full secret only
@@ -706,6 +781,28 @@ export async function main(): Promise<BootHandles> {
         });
       }
     }
+    // Resolve the prefilter channel set — names → slot indices. Channels
+    // that don't resolve get a warning so a typo doesn't silently
+    // disable the prefilter on a channel the operator expected it on.
+    const prefilterIdxs = new Set<number>();
+    for (const name of config.prefilterChannels) {
+      const wanted = name.trim().toLowerCase();
+      const match = channels.find(
+        (c) => c.name.trim().toLowerCase() === wanted,
+      );
+      if (match === undefined) {
+        logInfo(
+          `WARNING — prefilter channel "${name}" did not resolve to a slot; ` +
+            `the prefilter will not apply on that channel.`,
+        );
+      } else {
+        prefilterIdxs.add(match.index);
+        logInfo(
+          `prefilter active on channel "${match.name}" (slot #${match.index})`,
+        );
+      }
+    }
+    prefilterChannelIdxSet = prefilterIdxs;
   } catch (err) {
     logError(
       "failed to read meshcore://channels — operator authority will NEVER be " +
@@ -890,6 +987,22 @@ export async function main(): Promise<BootHandles> {
           " → turn",
       );
     },
+    // Observability: one line per window the prefilter dropped (the
+    // agent was never invoked). Surfaces what the model didn't see.
+    onPrefiltered: ({ threadKey, eventCount, outcome }) => {
+      logInfo(
+        `window thread=${threadKey} events=${eventCount} → ${outcome.decision} (${outcome.reason})`,
+      );
+    },
+    // The bridge's cheap pre-filter — only consulted by the coalescer
+    // for non-priority windows on threads that aren't in their sticky
+    // open window. Returns an ignore outcome when no signal matches; the
+    // agent is never invoked. See buildBridgePrefilter for the rules.
+    prefilter: buildBridgePrefilter({
+      homeNodeName,
+      prefilterChannelIdxSet,
+      priorityKeywords,
+    }),
     // Observability: one line per tool dispatch — including refractory blocks
     // that never reach the inner facade. Suppress `report_outcome` because
     // its decoded outcome is already logged via `loggedRecordOutcome`.
