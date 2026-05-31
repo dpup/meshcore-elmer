@@ -503,6 +503,48 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     return undefined;
   };
 
+  /**
+   * Derive a thread key from a `send_mesh_message` tool input's `target`.
+   * Used by the autonomous-turn branch in {@link wrappedExecutor}: an
+   * autonomous turn has `ctx.kind === "autonomous"` with no
+   * channelIdx/contactKey, so the per-thread refractory + sticky-window
+   * machinery cannot be keyed off the turn context. The tool input *does*
+   * carry the target, though, and channel targets are easy to parse: an
+   * agent-supplied `"#<digits>"` or bare `"<digits>"` maps directly to
+   * `channel:<idx>`.
+   *
+   * Contact targets are deliberately out of scope: a target like
+   * `"alice"` or a hex prefix would need name resolution against the home
+   * node's contact book to map back to the sender pubkey we use as the
+   * contact thread key. DMs aren't budgeted by the bucket anyway, and the
+   * sticky-prefilter open window on DMs is less load-bearing — so skipping
+   * refractory/sticky for autonomous DMs is acceptable.
+   *
+   * Returns `undefined` on invalid input shapes (non-object, missing
+   * `target`, non-string target, or a target that doesn't match the
+   * channel index forms).
+   */
+  const threadKeyOfSendTarget = (input: unknown): string | undefined => {
+    if (input === null || typeof input !== "object") return undefined;
+    const target = (input as { target?: unknown }).target;
+    if (typeof target !== "string") return undefined;
+    const trimmed = target.trim();
+    if (trimmed === "") return undefined;
+    // `#<digits>` — explicit channel index form.
+    const hashMatch = /^#(\d+)$/.exec(trimmed);
+    if (hashMatch !== null) {
+      return `channel:${Number(hashMatch[1])}`;
+    }
+    // Bare numeric — also a channel index per the SEND tool's target grammar.
+    const bareMatch = /^\d+$/.exec(trimmed);
+    if (bareMatch !== null) {
+      return `channel:${Number(trimmed)}`;
+    }
+    // `#name` (non-numeric) and bare contact names/hex prefixes are out
+    // of scope — we can't resolve names here.
+    return undefined;
+  };
+
   const isPriorityEvent = (event: TrafficEvent): boolean => {
     if (priorityKeywords.length === 0) return false;
     const text = event.text;
@@ -606,7 +648,18 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
     ctx,
   ): Promise<ToolResult> => {
     if (name === TOOL_NAMES.SEND_MESH_MESSAGE) {
-      const threadKey = threadKeyOfContext(ctx);
+      // For coalesced turns the thread key comes from the turn context
+      // (which carries the channel/contact identity of the trigger). For
+      // autonomous turns the ctx has no thread — derive the thread key
+      // from the SEND's `target` so the refractory bucket is decremented
+      // and the prefilter sticky window opens on the recipient thread.
+      // Without this, an autonomous turn could spam a channel with no
+      // budget enforcement, and an autonomous DM asking operator X a
+      // question would leave X's reply at the mercy of the prefilter.
+      const threadKey =
+        ctx.kind === "autonomous"
+          ? threadKeyOfSendTarget(input)
+          : threadKeyOfContext(ctx);
       if (threadKey !== undefined && !canTransmit(threadKey)) {
         const result: ToolResult = {
           content:
@@ -869,8 +922,13 @@ export function createCoalescer(inputs: CoalescerInputs): Coalescer {
   const currentTurnIsPriority = (): boolean => activeTurnPriority;
 
   const noteTransmit = (threadKey: string): void => {
-    const t = threads.get(threadKey);
-    if (t === undefined) return;
+    // Ensure the thread state exists. An autonomous turn that initiates
+    // a SEND on a previously-unseen channel (no prior inbound buffered
+    // there) would otherwise no-op here: no token decrement, no sticky
+    // window opens, and the recipient's first reply might be dropped by
+    // the prefilter. Reusing `ensureThread` keeps construction in one
+    // place (full token budget, refill anchor at `clock.now()`).
+    const t = ensureThread(threadKey);
     // Successful transmission ⇒ refresh the prefilter open window — when
     // the bot replies on a thread, operators may reply back; the
     // follow-up should reach the agent unfiltered. Applies to DMs too

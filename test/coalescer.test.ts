@@ -813,3 +813,214 @@ describe("M5 coalescer — self-echo layer 2 (PRD §5.4)", () => {
     expect(errors).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 8. Autonomous-turn `send_mesh_message` regression — the autonomous ctx
+// (`{kind: "autonomous"}`) carries no thread, but the SEND's target does. The
+// coalescer must derive the channel thread key from the SEND input so:
+//   (a) the channel's leaky-bucket budget decrements (no airtime free pass),
+//   (b) the recipient thread's prefilter sticky window opens (operator replies
+//       reach the agent without being dropped as ambient chatter).
+// ---------------------------------------------------------------------------
+
+describe("M5 coalescer — autonomous-turn send derives thread key from target (PRD §5.4 / prefilter)", () => {
+  it("an autonomous turn that sends `#5` decrements channel:5 bucket and opens the channel:5 prefilter sticky window", async () => {
+    const clock = new SimClock();
+    const session = new FakeAgentSession();
+    const sendCalls: { target: string; text: string }[] = [];
+    const prefilterCalls: { threadKey: string }[] = [];
+
+    const executor = async (
+      name: string,
+      input: unknown,
+    ): Promise<{ content: string; outcome?: TurnOutcome }> => {
+      if (name === "send_mesh_message") {
+        const i = (input ?? {}) as { target?: string; text?: string };
+        sendCalls.push({ target: i.target ?? "", text: i.text ?? "" });
+        return {
+          content: `sent kind=channel text=${JSON.stringify(i.text ?? "")}`,
+        };
+      }
+      if (name === "report_outcome") {
+        const i = (input ?? {}) as { decision?: string; reason?: string };
+        const outcome: TurnOutcome = {
+          decision: (i.decision as TurnOutcome["decision"]) ?? "ignore",
+          reason: i.reason ?? "",
+        };
+        return { content: "ok", outcome };
+      }
+      return { content: `error: unstubbed tool ${name}` };
+    };
+
+    const coalescer = createCoalescer({
+      session,
+      executor,
+      buildContext: (event) => buildContextFromEvent(event),
+      formatUserMessage: (events) => formatUserMessageWindow(events),
+      clock,
+      // A prefilter that always drops — so a subsequent ambient channel:5
+      // event will reach the agent ONLY if the sticky window opened on the
+      // autonomous send. Without the fix, the prefilter drops the reply.
+      prefilter: ({ ctx }) => {
+        const key =
+          ctx.kind === "channel" ? `channel:${ctx.channelIdx}` : "?";
+        prefilterCalls.push({ threadKey: key });
+        return { decision: "ignore", reason: "prefiltered" };
+      },
+    });
+
+    // The autonomous turn: send `#5`, then ignore. The send carries no ctx
+    // thread (autonomous), so the fix must read the channel index from the
+    // SEND target.
+    session.script(
+      scriptTurn({
+        tools: [
+          {
+            name: "send_mesh_message",
+            input: { target: "#5", text: "autonomous announce" },
+          },
+          {
+            name: "report_outcome",
+            input: { decision: "ignore", reason: "announced" },
+          },
+        ],
+        outcome: { decision: "ignore", reason: "announced" },
+      }),
+    );
+
+    // Drive the autonomous turn.
+    await coalescer.runAutonomousTurn("scheduled tick");
+    for (let i = 0; i < 32; i++) await Promise.resolve();
+
+    // The send went through (it isn't blocked — bucket starts full).
+    expect(sendCalls).toEqual([
+      { target: "#5", text: "autonomous announce" },
+    ]);
+
+    // (a) Bucket on channel:5 decremented. The default capacity is
+    //     CHANNEL_BURST_TOKENS_DEFAULT; after one consume we still have
+    //     >=1 token, so canTransmit is still true — but consuming
+    //     `cap - 1` more transmits MUST drain it, proving the autonomous
+    //     send actually drew from the same bucket as coalesced traffic.
+    expect(coalescer.canTransmit("channel:5")).toBe(true);
+    const cap = CHANNEL_BURST_TOKENS_DEFAULT;
+    // Drain the bucket from inside the coalescer by issuing further
+    // autonomous sends. (cap - 1) more transmits ⇒ bucket empty.
+    for (let n = 1; n < cap; n++) {
+      session.script(
+        scriptTurn({
+          tools: [
+            {
+              name: "send_mesh_message",
+              input: { target: "#5", text: `again ${n}` },
+            },
+            {
+              name: "report_outcome",
+              input: { decision: "ignore", reason: "still going" },
+            },
+          ],
+          outcome: { decision: "ignore", reason: "still going" },
+        }),
+      );
+      await coalescer.runAutonomousTurn(`tick ${n}`);
+      for (let i = 0; i < 32; i++) await Promise.resolve();
+    }
+    expect(sendCalls).toHaveLength(cap);
+    expect(coalescer.canTransmit("channel:5")).toBe(false);
+
+    // (b) Sticky prefilter window on channel:5 opened. An ambient
+    //     non-priority message on channel:5 within the sticky window
+    //     must reach the agent (one more scripted turn) instead of being
+    //     prefiltered into ignore. If the sticky window did NOT open,
+    //     the prefilter would short-circuit the window and no further
+    //     scripted turn would consume.
+    session.script(
+      scriptTurn({
+        tools: [
+          {
+            name: "report_outcome",
+            input: { decision: "ignore", reason: "saw reply" },
+          },
+        ],
+        outcome: { decision: "ignore", reason: "saw reply" },
+      }),
+    );
+    const turnsBefore = session.turns.length;
+    const prefilterBefore = prefilterCalls.length;
+    coalescer.push({
+      id: "reply-1",
+      at: clock.now(),
+      kind: "channel",
+      decryptVerified: true,
+      direction: "in",
+      channelIdx: 5,
+      text: "got it, thanks",
+    });
+    await advance(clock, WINDOW_CHANNEL_DEFAULT_MS + 1_000);
+    await coalescer.flush();
+
+    // A real turn ran (prefilter was skipped, sticky window held).
+    expect(session.turns).toHaveLength(turnsBefore + 1);
+    expect(prefilterCalls.length).toBe(prefilterBefore);
+    expect(session.turns[turnsBefore]?.ctx.kind).toBe("channel");
+  });
+
+  it("an autonomous turn that sends to a contact name does NOT throw and the send proceeds (refractory/sticky skipped — out of scope)", async () => {
+    // Contact targets aren't parseable to a thread key (we'd need name
+    // resolution against the home contact book). The fix's pragmatic
+    // scope: skip refractory + sticky for autonomous DMs. The send
+    // itself must still go through unchanged.
+    const clock = new SimClock();
+    const session = new FakeAgentSession();
+    const sendCalls: { target: string; text: string }[] = [];
+
+    const executor = async (
+      name: string,
+      input: unknown,
+    ): Promise<{ content: string; outcome?: TurnOutcome }> => {
+      if (name === "send_mesh_message") {
+        const i = (input ?? {}) as { target?: string; text?: string };
+        sendCalls.push({ target: i.target ?? "", text: i.text ?? "" });
+        return { content: `sent kind=contact text=${JSON.stringify(i.text ?? "")}` };
+      }
+      if (name === "report_outcome") {
+        const i = (input ?? {}) as { decision?: string; reason?: string };
+        const outcome: TurnOutcome = {
+          decision: (i.decision as TurnOutcome["decision"]) ?? "ignore",
+          reason: i.reason ?? "",
+        };
+        return { content: "ok", outcome };
+      }
+      return { content: `error: unstubbed tool ${name}` };
+    };
+
+    const coalescer = createCoalescer({
+      session,
+      executor,
+      buildContext: (event) => buildContextFromEvent(event),
+      formatUserMessage: (events) => formatUserMessageWindow(events),
+      clock,
+    });
+
+    session.script(
+      scriptTurn({
+        tools: [
+          {
+            name: "send_mesh_message",
+            input: { target: "alice", text: "are you ok?" },
+          },
+          {
+            name: "report_outcome",
+            input: { decision: "ignore", reason: "asked" },
+          },
+        ],
+        outcome: { decision: "ignore", reason: "asked" },
+      }),
+    );
+
+    await coalescer.runAutonomousTurn("check on alice");
+    for (let i = 0; i < 32; i++) await Promise.resolve();
+
+    expect(sendCalls).toEqual([{ target: "alice", text: "are you ok?" }]);
+  });
+});
