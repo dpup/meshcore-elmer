@@ -27,6 +27,7 @@ import type { RiskTier } from "@dpup/meshcore-mcp";
  * canonical. Re-trimming would silently paper over an unexpected wire shape.
  */
 export function tierOf(command: string): RiskTier | undefined {
+  if (!Object.hasOwn(ADMIN_COMMANDS, command)) return undefined;
   const def = ADMIN_COMMANDS[command];
   return def?.tier;
 }
@@ -35,7 +36,12 @@ export function tierOf(command: string): RiskTier | undefined {
  * `true` iff `command` is a registered admin command. A negative answer at
  * this seam is the §8.4-gate's "unknown command" — rejected with a tier of
  * `"unknown"` in the audit record (PRD §8.7).
+ *
+ * Uses `Object.hasOwn` rather than `ADMIN_COMMANDS[command] !== undefined`
+ * so inherited `Object.prototype` keys (`toString`, `constructor`,
+ * `__proto__`, `hasOwnProperty`, `valueOf`, …) are correctly rejected as
+ * unknown commands instead of resolving to prototype methods.
  */
 export function isKnownCommand(command: string): boolean {
-  return ADMIN_COMMANDS[command] !== undefined;
+  return Object.hasOwn(ADMIN_COMMANDS, command);
 }

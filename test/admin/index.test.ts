@@ -542,6 +542,47 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     });
   });
 
+  // Regression: `isKnownCommand` used `ADMIN_COMMANDS[command] !== undefined`,
+  // which for inherited `Object.prototype` keys (`toString`, `constructor`,
+  // `__proto__`, `hasOwnProperty`, `valueOf`, …) resolved to the prototype
+  // method (truthy) and let the command through as tier=read via the
+  // `tierOf(command) ?? "read"` fallback. Anything that ends up at the
+  // executor here is the bug; the gate must reject these names as unknown.
+  it.each([
+    "toString",
+    "constructor",
+    "hasOwnProperty",
+    "valueOf",
+    "__proto__",
+  ])(
+    "Object.prototype key %p rejects as unknown (not tier=read)",
+    async (command) => {
+      const { executor: inner, calls } = recordingExecutor();
+      const { wrap, audit } = buildWrap(
+        { "rocky-ridge": { destructive: "operator" } },
+        noopConfirmer(),
+        inner,
+      );
+
+      const result = await wrap(
+        "admin_command",
+        { target_node: "rocky-ridge", command },
+        CTX_ADMIN_CHANNEL,
+      );
+
+      expect(result.content).toMatch(/^error: admin_command rejected:/);
+      expect(result.content).toContain("unknown admin command");
+      expect(calls).toHaveLength(0);
+      expect(audit[0]).toMatchObject({
+        command,
+        tier: "unknown",
+        requiredAuthority: "unknown",
+        decision: "rejected",
+      });
+      expect(audit[0]?.tier).not.toBe("read");
+    },
+  );
+
   it("autonomous turn against operator policy rejects (no escalation)", async () => {
     const { executor: inner, calls } = recordingExecutor();
     const { wrap, audit } = buildWrap(
