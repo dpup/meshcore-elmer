@@ -52,11 +52,16 @@ export interface EnsureAgentInputs {
   /** Optional system prompt (PRD §6) — drafted at M3 (`prompt.ts`), refined at M5. */
   system?: string;
   /**
-   * When `true`, register `agent_toolset_20260401` (bash / read / write /
-   * edit / glob / grep) alongside the custom tools. Required for the agent
-   * to read and write memory at `/mnt/memory/…`. Default `false` (custom
-   * tools only). Flipping this for an existing `agentId` produces a tool-
-   * registry drift the warning at boot will surface.
+   * When `true`, register `agent_toolset_20260401` alongside the custom
+   * tools, with `bash` explicitly disabled. The enabled subset is `read`
+   * / `write` / `edit` / `glob` / `grep` — required for the agent to
+   * read and write memory at `/mnt/memory/…`. `bash` is excluded because
+   * memory needs file tools only; including arbitrary shell execution
+   * would be a prompt-injection blast-radius expansion (a successful
+   * injection could shell-out via `bash` instead of being confined to
+   * memory writes). Default `false` (custom tools only). Flipping this
+   * for an existing `agentId` produces a tool-registry drift the warning
+   * at boot will surface.
    */
   enableAgentToolset?: boolean;
 }
@@ -67,12 +72,12 @@ export interface EnsureAgentInputs {
  * rather than at the first turn). Otherwise creates a fresh agent and logs
  * the new id to stderr — operators persist it back into `ELMER_AGENT_ID`.
  *
- * Registers `agent_toolset_20260401` (bash / read / write / edit / glob /
- * grep) when {@link EnsureAgentInputs.enableAgentToolset} is set — the
- * agent needs the file tools to read/write its memory store mount. The
- * toolset is otherwise omitted (custom tools only, PRD §6, plan §3); the
- * mode is controlled by the bridge entrypoint based on
- * `ELMER_DISABLE_MEMORY`.
+ * Registers `agent_toolset_20260401` (read / write / edit / glob / grep —
+ * `bash` explicitly disabled) when {@link EnsureAgentInputs.enableAgentToolset}
+ * is set — the agent needs the file tools to read/write its memory store
+ * mount, but doesn't need shell execution. The toolset is otherwise omitted
+ * (custom tools only, PRD §6, plan §3); the mode is controlled by the
+ * bridge entrypoint based on `ELMER_DISABLE_MEMORY`.
  *
  * ### Drift caveat for an already-bootstrapped agent (M3 → M5/M9)
  *
@@ -113,8 +118,20 @@ export async function ensureAgent(
       [k: string]: unknown;
     },
   }));
+  // When the toolset is on, disable `bash` explicitly via per-tool config
+  // overrides. The agent only needs file tools (read/write/edit/glob/grep)
+  // to operate its memory mount; `bash` would be unnecessary blast-radius
+  // expansion if a prompt-injection ever hijacked a turn. The SDK applies
+  // `configs[]` as overrides atop the default-enabled toolset, so naming
+  // only `bash` here keeps every other tool at its default-on state.
   const tools = inputs.enableAgentToolset === true
-    ? [{ type: "agent_toolset_20260401" as const }, ...customTools]
+    ? [
+        {
+          type: "agent_toolset_20260401" as const,
+          configs: [{ name: "bash" as const, enabled: false }],
+        },
+        ...customTools,
+      ]
     : customTools;
   const created = await client.beta.agents.create({
     name: AGENT_NAME,

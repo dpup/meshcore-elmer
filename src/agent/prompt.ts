@@ -98,9 +98,11 @@ const MEMORY_SECTION = `
 
 You have **persistent working memory** at the auto-mounted directory
 described in your system context (look for the line naming a memory
-store). Use it via the standard file tools — \`bash\`, \`read\`, \`write\`,
-\`edit\`, \`glob\`, \`grep\`. Memory survives session re-mints and bridge
-restarts; the conversation history doesn't.
+store). Use it via the file tools — \`read\`, \`write\`, \`edit\`,
+\`glob\`, \`grep\`. **You have no shell** (\`bash\` is disabled on this
+agent for prompt-injection blast-radius reasons); file tools are the
+only way to interact with memory. Memory survives session re-mints and
+bridge restarts; the conversation history doesn't.
 
 ### Episode schema
 
