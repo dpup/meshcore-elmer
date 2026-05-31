@@ -136,6 +136,18 @@ export interface DispatchedCallLike {
 const REPORT_OUTCOME = "report_outcome";
 
 /**
+ * The bridge's documented error-shape convention: a {@link ToolResult} whose
+ * `content` begins with `"error:"` (see `src/agent/tools.ts` — `errorResult`,
+ * and `src/admin/index.ts`). We use this to detect a parse-error /
+ * policy-denied result so we do **not** fabricate a `report_outcome` from
+ * input the executor itself rejected as malformed — see the call site for the
+ * rationale (the audit log must not claim a decision the agent never made).
+ */
+function isErrorShapedResult(result: ToolResult): boolean {
+  return typeof result.content === "string" && result.content.startsWith("error:");
+}
+
+/**
  * The constructor inputs — the subset of {@link ElmerConfig} the cloud
  * surface requires, the registered custom tools, and the injected client.
  * `agentId` / `environmentId` / `sessionId` come from bootstrap (see
@@ -163,6 +175,10 @@ export interface ManagedAgentSessionOptions {
  * (e.g. extra keys); falls back to a synthesized "ignore" outcome with a
  * descriptive reason rather than crashing the turn. The reason field is
  * coerced to a string for safety.
+ *
+ * Used by the synthesized `report_outcome` shim (which has no executor to
+ * defer to — the input *is* the outcome) and as a last-resort fallback only
+ * when the input is structurally valid (see {@link tryDecodeOutcome}).
  */
 function decodeOutcome(input: unknown): TurnOutcome {
   const obj = (input ?? {}) as Record<string, unknown>;
@@ -176,6 +192,30 @@ function decodeOutcome(input: unknown): TurnOutcome {
       ? (obj["reason"] as string)
       : `report_outcome called with unrecognized input: ${JSON.stringify(input)}`;
   return { decision, reason };
+}
+
+/**
+ * Strict version of {@link decodeOutcome} — returns `null` when the input is
+ * not a structurally-valid `report_outcome` (missing/invalid `decision` or
+ * `reason`). Used by the out-of-band capture loop so a malformed input that
+ * the executor already rejected as `"error: ..."` is **not** synthesized into
+ * a fabricated `decision: "ignore"` outcome (which would lie to the audit
+ * log about what the agent reported).
+ */
+function tryDecodeOutcome(input: unknown): TurnOutcome | null {
+  if (input === null || typeof input !== "object") return null;
+  const obj = input as Record<string, unknown>;
+  const rawDecision = obj["decision"];
+  if (
+    rawDecision !== "reply" &&
+    rawDecision !== "ignore" &&
+    rawDecision !== "hold"
+  ) {
+    return null;
+  }
+  const rawReason = obj["reason"];
+  if (typeof rawReason !== "string") return null;
+  return { decision: rawDecision, reason: rawReason };
 }
 
 /** Default trivial-object schema used when synthesizing the `report_outcome` shim. */
@@ -292,7 +332,14 @@ export class ManagedAgentSession implements AgentSession {
         call.event.name === REPORT_OUTCOME &&
         "input" in call.event
       ) {
-        captured.outcome = decodeOutcome(call.event.input);
+        // Only capture an outcome from the runner's yielded event when the
+        // input is structurally valid. A malformed input that the executor
+        // already rejected as `"error: ..."` must NOT be synthesized into a
+        // fabricated `decision: "ignore"` outcome here either — the audit
+        // log would lie about what the agent reported. The coalescer's
+        // null-outcome fallback ("no outcome ⇒ ignore" with a clear "missing
+        // outcome" reason) covers the degenerate path.
+        captured.outcome = tryDecodeOutcome(call.event.input);
       }
     }
 
@@ -322,7 +369,21 @@ function buildRunnerEntry(
     run: async (input: unknown): Promise<string> => {
       const result: ToolResult = await executor(def.name, input, ctx);
       if (def.name === REPORT_OUTCOME) {
-        captured.outcome = result.outcome ?? decodeOutcome(input);
+        // Only fall back to decoding the raw input when the executor did NOT
+        // reject it as malformed. The M3 facade's `handleReportOutcome`
+        // returns an error-shaped ToolResult (no `.outcome`) for unparseable
+        // input — if we then synthesized an outcome from that same input, we
+        // would fabricate a `decision: "ignore"` (with a "unrecognized input"
+        // reason) the agent never reported, and the audit log would lie. By
+        // leaving `captured.outcome` null on an error-shaped result, the
+        // coalescer's downstream fallback ("no outcome ⇒ ignore") still
+        // applies — but the audit reflects that the agent never made a
+        // valid decision rather than fabricating one.
+        if (result.outcome !== undefined) {
+          captured.outcome = result.outcome;
+        } else if (!isErrorShapedResult(result)) {
+          captured.outcome = decodeOutcome(input);
+        }
       }
       return result.content;
     },

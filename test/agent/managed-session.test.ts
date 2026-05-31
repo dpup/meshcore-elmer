@@ -280,4 +280,81 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
       reason: "humans answered",
     });
   });
+
+  it("does NOT fabricate a 'decision: ignore' outcome when the executor rejects malformed report_outcome input (regression)", async () => {
+    // Regression: if the agent calls `report_outcome` with malformed input
+    // (e.g. `decision: "frob"`), the M3 facade's `handleReportOutcome`
+    // returns an error-shaped ToolResult (no `.outcome`). The adapter must
+    // NOT then synthesize a fake `decision: "ignore"` outcome by decoding
+    // the same malformed input — the audit log would lie about what the
+    // agent actually reported. The coalescer's downstream null-outcome
+    // fallback covers the degenerate path; the adapter's job is to surface
+    // the agent's REAL signal, not invent one.
+    const tools: CustomToolDef[] = [
+      {
+        type: "custom",
+        name: "report_outcome",
+        description: "control terminator",
+        input_schema: {
+          type: "object",
+          properties: {
+            decision: { type: "string", enum: ["reply", "ignore", "hold"] },
+            reason: { type: "string" },
+          },
+          required: ["decision", "reason"],
+        },
+      },
+    ];
+
+    // The agent calls report_outcome with an invalid `decision` value.
+    const malformedInput = { decision: "frob", reason: "i dunno" };
+    const dispatches: ScriptedDispatch[] = [
+      { name: "report_outcome", input: malformedInput },
+    ];
+    const fake = fakeAnthropic(dispatches);
+
+    // The executor mimics the M3 facade: an unparseable input is rejected
+    // as an error-shaped result with no `.outcome` field.
+    const executor: ToolExecutor = async (name, input) => {
+      if (
+        name === "report_outcome" &&
+        (input as { decision?: string }).decision !== "reply" &&
+        (input as { decision?: string }).decision !== "ignore" &&
+        (input as { decision?: string }).decision !== "hold"
+      ) {
+        return {
+          content: "error: report_outcome `decision` must be reply|ignore|hold",
+        };
+      }
+      return { content: "ok" };
+    };
+
+    const session = new ManagedAgentSession({
+      client: fake.client,
+      sessionId: "sesn_err",
+      agentId: "agent_err",
+      environmentId: "env_err",
+      model: "claude-sonnet-4-6",
+      tools,
+    });
+
+    const result = await session.runTurn(
+      "burst on #public",
+      channelCtx,
+      executor,
+    );
+
+    // The runner posted the error back to the agent so it can read + retry.
+    expect(fake.postedResults).toEqual([
+      "error: report_outcome `decision` must be reply|ignore|hold",
+    ]);
+
+    // CRITICAL: the bridge must NOT record a fabricated outcome. The agent
+    // never made a valid decision; the captured outcome must be null so the
+    // coalescer's downstream "missing outcome ⇒ ignore (with explicit
+    // reason)" fallback applies — instead of the audit silently claiming
+    // the agent picked `ignore` with a synthesized "unrecognized input"
+    // reason it did not write.
+    expect(result.outcome).toBeNull();
+  });
 });
