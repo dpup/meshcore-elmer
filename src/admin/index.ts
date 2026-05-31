@@ -141,6 +141,22 @@ export interface WithAdminAuthzInputs {
    * into an error-shaped `ToolResult` + an audit record.
    */
   onError?: (err: unknown) => void;
+  /**
+   * The admin-command catalogue (one `  • name [tier, scope] — params`
+   * line per enumerated command). Appended to the
+   * `admin_command rejected: unknown admin command "X"` error so a
+   * guess at a wrong name teaches the agent the valid set in the
+   * failure response — defense in depth against the prompt-time
+   * catalogue (which lives in `admin_command`'s tool description)
+   * either drifting or being deprioritized by the agent.
+   *
+   * Optional so the existing test corpus keeps passing without
+   * threading a catalogue through every fixture; absent ⇒ the
+   * rejection error is the bare reason, the pre-catalogue behavior.
+   * Production wires the same {@link buildAdminCatalogue} result both
+   * here and in `createTools`.
+   */
+  adminCatalogue?: string;
 }
 
 /**
@@ -251,7 +267,16 @@ const handleAdminCommand: GatedToolHandler = async (gate) => {
       trigger: triggerOf(ctx),
       outcome: "rejected",
     });
-    return errorResult(`admin_command rejected: ${reason}`);
+    // Append the catalogue so the failure response teaches the agent
+    // the valid command set. The audit record stays terse (the
+    // catalogue is static at boot — repeating it in every audit line
+    // would just bloat the log); only the agent-facing error grows.
+    const catalogue = inputs.adminCatalogue;
+    const message =
+      catalogue !== undefined && catalogue !== ""
+        ? `admin_command rejected: ${reason}. Valid commands:\n${catalogue}`
+        : `admin_command rejected: ${reason}`;
+    return errorResult(message);
   }
 
   // tierOf returns RiskTier because isKnownCommand is true. The `?? "read"`

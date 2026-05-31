@@ -53,6 +53,7 @@ import { ManagedAgentSession } from "./agent/managed-session.js";
 import type { ToolResult, TurnOutcome } from "./agent/session.js";
 import { buildSystemPrompt } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
+import { buildAdminCatalogue } from "./agent/admin-catalogue.js";
 import { createAudit } from "./admin/audit.js";
 import type { AdminAudit, AdminAuditRecord } from "./admin/audit.js";
 import { withAdminAuthz } from "./admin/index.js";
@@ -682,11 +683,24 @@ export async function main(): Promise<BootHandles> {
     recorder.recordOutcome(outcome);
   };
 
+  // Build the admin-command catalogue once at boot so the agent sees
+  // every enumerated meshcore-mcp command name + tier + scope + params
+  // in its `admin_command` tool description on every turn — no separate
+  // discovery tool call needed. Built synchronously from the imported
+  // `ADMIN_COMMANDS` registry; the same catalogue feeds the unknown-
+  // command rejection's error in `withAdminAuthz` (so a wrong guess
+  // returns the valid set in the error too).
+  const adminCatalogue = buildAdminCatalogue();
+  logInfo(
+    `admin catalogue loaded — ${adminCatalogue.split("\n").length} commands`,
+  );
+
   const { tools, executor } = createTools({
     mcp,
     eventLog,
     recordOutcome: loggedRecordOutcome,
     messageMaxChars: config.messageMaxChars,
+    adminCatalogue,
   });
 
   // M8: read the home node's advertised name once at startup — the
@@ -856,6 +870,7 @@ export async function main(): Promise<BootHandles> {
     previewBuilder: defaultPreviewBuilder(),
     audit,
     clock,
+    adminCatalogue,
     onError: (err) => {
       logError("admin authz flow error (fail-closed)", err);
     },
