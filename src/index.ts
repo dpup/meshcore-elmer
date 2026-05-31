@@ -88,7 +88,8 @@ function persistIfChanged(
   if (
     prev.agentId === next.agentId &&
     prev.environmentId === next.environmentId &&
-    prev.sessionId === next.sessionId
+    prev.sessionId === next.sessionId &&
+    prev.memoryStoreId === next.memoryStoreId
   ) {
     return prev;
   }
@@ -903,9 +904,28 @@ export async function main(): Promise<BootHandles> {
   // attached at session creation, not added later).
   let memoryStoreId: string | undefined;
   if (!config.disableMemory) {
-    memoryStoreId = await ensureMemoryStore(anthropic, {
-      memoryStoreId: config.memoryStoreId ?? state.memoryStoreId,
-    });
+    const requestedMemoryStoreId =
+      config.memoryStoreId ?? state.memoryStoreId;
+    try {
+      memoryStoreId = await ensureMemoryStore(anthropic, {
+        memoryStoreId: requestedMemoryStoreId,
+      });
+    } catch (err) {
+      // A persisted memoryStoreId can become stale if the store was
+      // archived or deleted out-of-band — `retrieve` then 404s and
+      // crashes boot. Fall back to minting a fresh store rather than
+      // bricking the bridge. Operator should clear the stale id at
+      // their convenience (the warning tells them how).
+      logError(
+        `memory store retrieve failed for id=${requestedMemoryStoreId ?? "<none>"}; ` +
+          `falling back to mint. Clear ELMER_MEMORY_STORE_ID and the ` +
+          `memoryStoreId field in .elmer-state.json, then restart`,
+        err,
+      );
+      memoryStoreId = await ensureMemoryStore(anthropic, {
+        memoryStoreId: undefined,
+      });
+    }
     state = persistIfChanged(config.stateFile, state, {
       ...state,
       memoryStoreId,
