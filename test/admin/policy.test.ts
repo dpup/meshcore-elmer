@@ -135,6 +135,39 @@ describe("createAdminPolicy — home node handling (PRD §8.6)", () => {
     );
   });
 
+  it("the `home` literal key is reserved for the home node — a remote literally named `home` does NOT inherit it", () => {
+    // Operator runs with homeNodeName="alpha" and relaxes destructive on
+    // their own box via the `"home"` literal. A remote node also named
+    // "home" appears on the mesh — it must NOT inherit the relaxed
+    // policy; it falls back to the conservative default.
+    const policy = createAdminPolicy({
+      homeNodeName: "alpha",
+      config: {
+        home: { destructive: "operator" },
+      },
+    });
+    // The home node ("alpha") gets the relaxed policy via the `"home"`
+    // literal as before.
+    expect(policy.required("alpha", "destructive")).toBe("operator");
+    // But a remote target literally named "home" must NOT inherit it —
+    // it gets the conservative default. Case-insensitive on the trimmed
+    // name, so all of these reject the relaxed policy.
+    expect(policy.required("home", "destructive")).toBe(
+      CONSERVATIVE_DEFAULT.destructive,
+    );
+    expect(policy.required("HOME", "destructive")).toBe(
+      CONSERVATIVE_DEFAULT.destructive,
+    );
+    expect(policy.required("  Home  ", "destructive")).toBe(
+      CONSERVATIVE_DEFAULT.destructive,
+    );
+    // Other tiers on a remote "home" also fall back to conservative.
+    expect(policy.required("home", "config")).toBe(CONSERVATIVE_DEFAULT.config);
+    expect(policy.required("home", "sensitive")).toBe(
+      CONSERVATIVE_DEFAULT.sensitive,
+    );
+  });
+
   it("prefers an explicit by-name entry over an explicit `home` literal", () => {
     const policy = createAdminPolicy({
       homeNodeName: "home",

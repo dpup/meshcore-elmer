@@ -26,6 +26,16 @@
  * one node). The `"home"` key + the home node's advertised name still
  * win for the home node specifically.
  *
+ * ### The `"home"` literal is reserved for the home node
+ *
+ * The `"home"` config key is reserved by convention for the home node —
+ * it is **only** consulted when resolving policy for the home node
+ * itself. A remote node that happens to be named `"home"` (case-
+ * insensitive) does NOT inherit the home node's policy; it falls back
+ * to the conservative default like any other unconfigured remote. This
+ * prevents the operator's intent ("relax destructive on MY box") from
+ * silently leaking onto a stranger's mesh node that shares the name.
+ *
  * ### Case-insensitive matching
  *
  * Both home-node matching and remote-node lookup are case-insensitive on the
@@ -135,7 +145,13 @@ export function createAdminPolicy(inputs: AdminPolicyInputs): AdminPolicy {
     targetNode: string,
   ): Partial<Record<RiskTier, Authority>> | undefined => {
     if (isHome(targetNode)) return homePolicy;
-    return folded.get(targetNode.trim().toLowerCase());
+    const key = targetNode.trim().toLowerCase();
+    // For non-home targets, NEVER consult the `"home"` literal even if
+    // the target happens to be named `"home"` — that key is reserved
+    // for the home node by convention. A remote literally named "home"
+    // gets the conservative default like any other unconfigured node.
+    if (key === "home") return undefined;
+    return folded.get(key);
   };
 
   return {
