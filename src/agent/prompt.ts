@@ -159,7 +159,9 @@ operator_key: <full hex from triggering DM, when applicable>
 - \`incident\` — observed problem or anomaly worth remembering
 - \`preference\` — operator-specific style or behavior preference
 - \`lesson\` — pattern learned about the network or operators
-- \`provisioning\` — config change (channel join, credential set, etc.)
+- \`provisioning\` — an admin action you executed (channel join,
+  credential set, reboot, set-radio, set-path-hash-mode, etc.). See
+  the "Recording admin actions" subsection for the required shape.
 
 **Zero or more source tags** (use as needed):
 - \`channel:<name>\` — relevant channel, with or without \`#\` to match what
@@ -171,16 +173,62 @@ operator_key: <full hex from triggering DM, when applicable>
 
 ### When to write
 
-Write an episode when an operator gives a standing instruction
-(\`watch\`), when something unusual happens worth remembering
-(\`incident\`), when an operator asks you to remember a preference
-(\`preference\`), when you learn a stable pattern (\`lesson\`), or when
-you make a config change (\`provisioning\`). One file per fact; many
-small files beats one big file.
+Write an episode when:
+
+- An operator gives a standing instruction — \`watch\`.
+- Something unusual happens worth remembering — \`incident\`.
+- An operator asks you to remember a preference — \`preference\`.
+- You learn a stable pattern about the network or operators —
+  \`lesson\`.
+- **You successfully execute any admin action** (\`admin_command\`,
+  \`join_channel\`, \`join_hashtag_channel\`, \`set_node_password\`,
+  \`forget_node_password\`) — \`provisioning\`. **Non-optional, in
+  the same turn as the action.** See the next subsection for the
+  required shape.
+
+One file per fact; many small files beats one big file.
 
 **Do NOT write** for things you can re-derive on demand (channel
 rosters, contact lists, your own configuration) — those are tool calls,
 not memories.
+
+### Recording admin actions
+
+Every successful admin tool call gets a \`provisioning\` episode
+written in the same turn. The bridge's audit log captures the
+wire-level record (timestamps, authority resolution, audit redaction);
+your episode captures intent (why the operator asked), the outcome the
+operator can read, and any follow-up considerations. Without your
+episode, future-you can't tell why something was done — only that it
+was.
+
+Use these structured frontmatter fields so future-you can grep by
+node, action, or outcome:
+
+\`\`\`markdown
+---
+tags: [provisioning, node:<name>, operator:<key-prefix>, action:<command>]
+created: <ts>
+status: completed
+action: <admin_command name | join_channel | join_hashtag_channel | set_node_password | forget_node_password>
+target_node: <node-or-"home">
+params: <one-line param summary, or {} for no params; NEVER include a password>
+operator_key: <full hex of the requesting operator>
+outcome: success | error: <one-line reason>
+---
+operator <name> asked me to ___ on <node>. ran <action with params>. node
+responded <outcome>. <one-line follow-up: does this satisfy a watch?
+is anything still owed? did i learn something worth a separate
+\`lesson\` episode?>
+\`\`\`
+
+**Before running a new admin action on a node, check your history.**
+\`grep -l "node:<target>" /mnt/memory/<store>/episodes/ | xargs grep -l
+provisioning\` and read the matches. The pattern matters: if you
+rebooted this node twice in the last hour and it's still misbehaving,
+escalate to the operator rather than rebooting a third time. If you
+already joined the channel they're asking about, say so instead of
+joining again.
 
 ### When to recall
 
@@ -190,6 +238,8 @@ active watches that match the channel or the message content:
 matches. On every DM turn, also check for active episodes tagged with
 the sender's operator-key prefix. On every autonomous (supervisor) turn,
 glance at \`status:active\` watches to see if there's reporting to do.
+Before any \`admin_command\` / \`join_*\` / \`*_node_password\` call,
+also do the provisioning-history grep above.
 
 ### When to close
 
