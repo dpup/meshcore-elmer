@@ -73,6 +73,19 @@ const CLIENT_VERSION = "0.0.0";
 const TRAFFIC_LIVE_URI = "meshcore://traffic/live";
 
 /**
+ * Upper bound on the live-traffic dedupe set. FIFO-evicted: when full, the
+ * oldest id is dropped before a new one is admitted. Sized at ≥ 10x
+ * `meshcore-mcp`'s recent-traffic buffer (~500 events) so the dedup window is
+ * generous in practice — every id that could realistically be re-pulled by the
+ * cursor-overlap path (§4.1) is still remembered. The cap exists so a
+ * long-running bridge does not leak: without it, the set grows monotonically
+ * for the process lifetime. A re-arrival of an id that's already been evicted
+ * (i.e. an event >5000 events stale) is treated as new — harmless in practice,
+ * and genuinely surprising if it ever happens.
+ */
+const SEEN_TRAFFIC_IDS_CAPACITY = 5_000;
+
+/**
  * The canonical uri of `meshcore-mcp`'s `channels` resource (PRD §8.7; plan
  * §7 "M8"). Read once at startup by the bridge to resolve the configured
  * `adminChannel` name (or `"#<index>"`) to a numeric `channelIdx`. Like
@@ -168,8 +181,14 @@ export class MeshcoreMcpClient {
    * notification ⇒ the seeding pull windows to "now" with the full buffer.
    */
   private trafficCursor: number | undefined;
-  /** Ids already emitted to the live-traffic listener — the dedupe set (§4.1). */
-  private readonly seenTrafficIds = new Set<string>();
+  /**
+   * Ids already emitted to the live-traffic listener — the dedupe set (§4.1).
+   * Implemented as an insertion-ordered {@link Map} so FIFO eviction at
+   * {@link SEEN_TRAFFIC_IDS_CAPACITY} is O(1): `keys().next().value` is the
+   * oldest id, `delete` removes it. Stores `null` because only the keys carry
+   * information — the value slot is unused.
+   */
+  private readonly seenTrafficIds = new Map<string, null>();
   /**
    * Serializes the notify-driven pulls: notifications can arrive faster than a
    * pull resolves, and overlapping pulls would race the cursor/dedupe state.
@@ -490,7 +509,14 @@ export class MeshcoreMcpClient {
         this.trafficCursor = evt.at;
       }
       if (this.seenTrafficIds.has(evt.id)) continue;
-      this.seenTrafficIds.add(evt.id);
+      // FIFO-evict the oldest id when the dedupe set is at cap, so the bridge
+      // does not leak memory over a long-running process. Map iteration is
+      // insertion-ordered, so the first key is the oldest entry.
+      if (this.seenTrafficIds.size >= SEEN_TRAFFIC_IDS_CAPACITY) {
+        const oldest = this.seenTrafficIds.keys().next().value;
+        if (oldest !== undefined) this.seenTrafficIds.delete(oldest);
+      }
+      this.seenTrafficIds.set(evt.id, null);
       fresh.push(evt);
     }
     return fresh;

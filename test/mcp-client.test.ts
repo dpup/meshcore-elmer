@@ -19,6 +19,7 @@ import {
   defineWorld,
   node,
 } from "@dpup/meshcore-sim";
+import type { TrafficEvent } from "@dpup/meshcore-mcp";
 
 import { MeshcoreMcpClient } from "../src/meshcore/mcp-client.js";
 import { makeSimServer } from "./helpers/sim-server.js";
@@ -79,5 +80,82 @@ describe("MeshcoreMcpClient over the in-process sim path (M0)", () => {
     const health = await mcp.getNodeHealth();
 
     expect(health.kind).toBe("home");
+  });
+});
+
+/**
+ * Regression: the live-traffic dedupe set is FIFO-capped at
+ * `SEEN_TRAFFIC_IDS_CAPACITY` (5000) so a long-running bridge does not leak
+ * memory. Feed many more events than the cap through the `subscribeTraffic`
+ * pull seam and assert the internal dedupe map's size is exactly the cap —
+ * the eviction is the load-bearing invariant.
+ */
+describe("MeshcoreMcpClient live-traffic dedupe FIFO eviction", () => {
+  let harness: SimServer | undefined;
+  let client: MeshcoreMcpClient | undefined;
+
+  afterEach(async () => {
+    if (client !== undefined) {
+      await client.close();
+      client = undefined;
+    }
+    if (harness !== undefined) {
+      await harness.cleanup();
+      harness = undefined;
+    }
+  });
+
+  it("caps the seenTrafficIds set at 5000 entries after folding 6000 events", async () => {
+    harness = await makeSimServer({
+      world: defineWorld({
+        homeNodeId: "home",
+        nodes: [node("home"), node("alice")],
+      }),
+    });
+    const mcp = new MeshcoreMcpClient(harness.clientTransport);
+    await mcp.connect();
+    client = mcp;
+
+    // Build 6000 unique events; the seed pull folds them all in one batch.
+    const events: TrafficEvent[] = Array.from({ length: 6_000 }, (_, i) => ({
+      id: `evt-${i}`,
+      at: i + 1,
+      kind: "contact" as const,
+      decryptVerified: true,
+      sender: "alice",
+      text: `m${i}`,
+    }));
+
+    let pulled = false;
+    const pull = async (): Promise<TrafficEvent[]> => {
+      if (pulled) return [];
+      pulled = true;
+      return events;
+    };
+
+    const subscription = await mcp.subscribeTraffic(
+      () => {
+        // The seed pull folds without emitting; subsequent pulls return [].
+      },
+      undefined,
+      pull,
+    );
+    await harness.flush();
+
+    // The Set is private; reach in via a structural cast to assert the cap.
+    // This is intentionally tight: the invariant is that size is exactly the
+    // cap (5000) after folding 6000 unique ids, not just <= cap.
+    const internal = mcp as unknown as {
+      seenTrafficIds: Map<string, null>;
+    };
+    expect(internal.seenTrafficIds.size).toBe(5_000);
+
+    // FIFO semantics: the oldest 1000 ids are evicted; the newest 5000 remain.
+    expect(internal.seenTrafficIds.has("evt-0")).toBe(false);
+    expect(internal.seenTrafficIds.has("evt-999")).toBe(false);
+    expect(internal.seenTrafficIds.has("evt-1000")).toBe(true);
+    expect(internal.seenTrafficIds.has("evt-5999")).toBe(true);
+
+    await subscription.close();
   });
 });
