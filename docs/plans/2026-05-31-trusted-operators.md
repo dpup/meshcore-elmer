@@ -64,10 +64,30 @@ unchanged.
 
 | Env var | Shape | Default | Validation |
 |---|---|---|---|
-| `ELMER_OPERATOR_PUBKEYS` | JSON array of hex pubkeys (or prefixes ≥ 12 hex chars) | `[]` | Each entry `/^[0-9a-f]{12,}$/i`; rejected with a legible `ConfigError`. Empty array closes the DM path. |
+| `ELMER_OPERATOR_PUBKEYS` | JSON array of hex pubkeys (full 64-hex recommended; ≥ 12 hex accepted) | `[]` | Each entry `/^[0-9a-f]{12,}$/i`; rejected with a legible `ConfigError`. Empty array closes the DM path. Entries < 64 hex log a stderr WARNING at load time. |
 
 Loaded once at startup, validated, threaded into `withAdminAuthz` via
 `WithAdminAuthzInputs.operatorPubkeys`.
+
+**Recommended config: full 64-hex pubkeys.** The canonical MeshCore
+companion-node public key is 32 bytes (64 hex chars). Production deploys
+should list the full key for every operator — it's the only configuration
+that makes the audit's `matchedPubkey` unambiguous (two operators sharing
+a 12-hex prefix would otherwise be conflated in audit attribution, and
+the bidirectional prefix matcher could return either one).
+
+**The 12-hex floor is debug / migration only.** It exists for development
+ergonomics (paste a few chars from a captured `pubKeyPrefix`) and for
+migration scenarios where the full key isn't yet known. It is NOT a
+production posture — a 12-hex prefix is forgeable with ~2^16 effort
+(48 bits of identity, less the 32-bit accidental-collision floor) and
+short prefixes can legitimately collide across operators. The config
+loader emits a stderr WARNING for every short entry naming the entry
+and the recommendation; the matcher (`matchOperatorPubkey`) returns the
+LONGEST matching allowlist entry when multiple match (so the audit
+record is at least the most-specific identity available) but cannot
+fully disambiguate when only a short prefix was configured. Update to
+the full key as soon as it's known.
 
 ---
 

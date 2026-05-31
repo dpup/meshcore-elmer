@@ -221,6 +221,20 @@ export function resolveTurnAuthority(
  * lowercases + trims) so the audit record can name which operator was
  * recognized, or `undefined` for no match.
  *
+ * **Longest-match-wins for ambiguity reduction.** With short allowlist
+ * entries (the 12-hex floor — see {@link MIN_OPERATOR_CONTACT_KEY_HEX} and
+ * `parseOperatorPubkeys`), bidirectional prefix matching can legitimately
+ * hit more than one entry — for example `["abc123def456", "abc123def4567890…"]`
+ * (two operators whose keys share a 12-hex prefix, or the same operator
+ * listed both as a short prefix and as the full key). We scan the entire
+ * allowlist and return the LONGEST matching entry, so the audit record's
+ * `matchedPubkey` names the most-specific identity available. When all
+ * entries are full 64-hex pubkeys (the recommended config — see the
+ * config-load warning in `parseOperatorPubkeys`) this is the unambiguous
+ * full key. When entries are short prefixes the audit attribution still
+ * MAY be one-of-many in principle — the longest-match heuristic only
+ * narrows it; full pubkeys are the only way to fully eliminate it.
+ *
  * The caller MUST pre-normalize `senderLc` (lowercase + trim) AND enforce
  * {@link MIN_OPERATOR_CONTACT_KEY_HEX} on its length; both are done at the
  * one caller, `resolveTurnAuthority`.
@@ -229,11 +243,15 @@ function matchOperatorPubkey(
   senderLc: string,
   operatorPubkeys: readonly string[],
 ): string | undefined {
+  let best: string | undefined;
   for (const pk of operatorPubkeys) {
-    if (pk.startsWith(senderLc)) return pk;
-    if (senderLc.startsWith(pk)) return pk;
+    if (pk.startsWith(senderLc) || senderLc.startsWith(pk)) {
+      if (best === undefined || pk.length > best.length) {
+        best = pk;
+      }
+    }
   }
-  return undefined;
+  return best;
 }
 
 /**

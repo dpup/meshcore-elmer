@@ -616,6 +616,16 @@ function parseBooleanDefaultTrue(raw: string | undefined): boolean {
 }
 
 /**
+ * The canonical full MeshCore companion-node public key length, in hex
+ * characters (32 bytes = 64 hex chars). Entries shorter than this are
+ * accepted (down to the 12-hex collision-resistance floor) but the
+ * config loader emits a stderr WARNING — a short prefix can collide and
+ * is forgeable with ~2^(N·4 − 32) effort. Full pubkeys are the
+ * recommended config for production.
+ */
+const FULL_OPERATOR_PUBKEY_HEX = 64;
+
+/**
  * Parse `ELMER_OPERATOR_PUBKEYS` — a JSON array of hex pubkey strings (or
  * prefixes). Each entry must be `/^[0-9a-f]+$/i` with at least 12 hex
  * characters (one byte is too permissive — 6 bytes / 12 hex is the floor
@@ -626,6 +636,14 @@ function parseBooleanDefaultTrue(raw: string | undefined): boolean {
  * the per-turn prefix matcher (`src/admin/authz.ts::matchesOperatorPubkey`)
  * compares already-canonical strings — no per-call allocation, and
  * `["AABB…", "aabb…"]` is one operator, not two.
+ *
+ * **Short-entry warning.** Entries shorter than {@link FULL_OPERATOR_PUBKEY_HEX}
+ * (the canonical full pubkey length) are accepted but logged to stderr at
+ * config-load time. A 12-hex prefix is forgeable with ~2^16 effort and can
+ * collide with other operators' keys — the audit's `matchedPubkey` becomes
+ * ambiguous in either case. The 12-hex floor is intentionally retained for
+ * debug / migration scenarios; production deploys should use full 64-hex
+ * pubkeys.
  */
 function parseOperatorPubkeys(raw: string | undefined): readonly string[] {
   if (raw === undefined) return [];
@@ -662,6 +680,17 @@ function parseOperatorPubkeys(raw: string | undefined): readonly string[] {
     if (seen.has(normalized)) continue;
     seen.add(normalized);
     out.push(normalized);
+    if (normalized.length < FULL_OPERATOR_PUBKEY_HEX) {
+      const n = normalized.length;
+      const forgeBits = Math.max(0, n * 4 - 32);
+      process.stderr.write(
+        `[WARN] ELMER_OPERATOR_PUBKEYS contains an entry of ${n} hex chars ` +
+          `("${normalized}"); ${FULL_OPERATOR_PUBKEY_HEX} hex (the full pubkey) ` +
+          "is recommended for unambiguous operator identification. A short " +
+          `prefix can collide and is forgeable with ~2^${forgeBits} effort. ` +
+          "Update the entry to the full key when possible.\n",
+      );
+    }
   }
   return out;
 }
