@@ -181,8 +181,12 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     expect(forgetAgain.content).toMatch(/no stored credential/);
   });
 
-  it("REJECTS set_node_password on a non-allowlisted node", async () => {
-    // Empty policy config ⇒ rocky-ridge is NOT allowlisted.
+  it("set_node_password works on any node WITHOUT pre-configuring it in adminPolicy", async () => {
+    // Empty policy config — rocky-ridge has no per-node entry. Operators
+    // do NOT have to pre-allowlist remote nodes for the bridge to
+    // remember credentials; the credential gate hardcodes
+    // operator+confirm regardless of the per-node table (set_credential
+    // affects bridge-local cache only, locally reversible).
     wired = await wireProductionStack([OPERATOR_KEY], {});
     const ctx: TurnContext = {
       kind: "contact",
@@ -195,17 +199,18 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
       { node: REMOTE_NODE, password: PASSWORD },
       ctx,
     );
-    expect(result.content).toMatch(/^error: set_node_password rejected:/);
-    expect(result.content).toMatch(/not on the admin node allowlist/);
+    expect(result.content).not.toMatch(/^error:/);
+    expect(result.content).toContain(REMOTE_NODE);
 
-    expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
       command: "set_node_password",
       targetNode: REMOTE_NODE,
-      decision: "rejected",
-      outcome: "rejected",
+      requiredAuthority: "operator+confirm",
+      decision: "confirm-approved",
+      outcome: "executed",
     });
-    // Password must not appear in a reject record either.
+    // Password still must not appear in the audit record (default-deny
+    // redaction covers bridge-side tools).
     expect(JSON.stringify(wired.audit[0])).not.toContain(PASSWORD);
   });
 

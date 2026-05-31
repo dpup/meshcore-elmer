@@ -4,32 +4,27 @@
  * The configuration shape (`ElmerConfig.adminPolicy`, validated at M0 in
  * `src/config.ts`) maps a node identifier → a partial map of `RiskTier` →
  * {@link Authority}. M8 consumes that table here, applies the §8.6
- * fail-closed defaults, and wires the home node's implicit, always-present
- * entry (PRD §8.6 — "the home node is an implicit, always-present entry").
+ * conservative defaults as the **implicit floor for every node**, and lets
+ * operators override per-node when they want stricter (or looser) rules.
  *
- * ### The fail-closed rules (PRD §6 decision #7, §8.6)
+ * ### Implicit allowlist + conservative default
  *
- * 1. **An unspecified tier for an allowlisted node ⇒ `"never"`.** The
- *    operator may pin only the tiers they care about; every other tier
- *    fails closed. No tier defaults to `autonomous` by omission.
- * 2. **A target node not in the allowlist ⇒ `"never"`.** PRD §8.7: "Neither
- *    is ever inferred from mesh traffic". The bridge never admins a node it
- *    was not told to admin. The home node is the lone implicit exception.
- * 3. **The home node is always allowlisted.** Its policy comes from the
- *    config's `"home"` key (case-insensitive match against the home node's
- *    advertised name), or — if no such entry exists — from the §8.6
- *    conservative default below.
+ * Every node is implicitly reachable — operators do NOT have to
+ * pre-configure remote nodes to manage them. A node not present in
+ * `adminPolicy` (or a tier the operator did not pin) gets the
+ * {@link CONSERVATIVE_DEFAULT} tier values:
  *
- * ### The conservative home default (PRD §8.6)
+ *   read         → autonomous   (telemetry reads are safe)
+ *   benign       → autonomous   (`advert`, `sync-time`)
+ *   config       → operator+confirm
+ *   destructive  → operator
+ *   sensitive    → never        (device-side credential rewrites stay blocked
+ *                                until an operator explicitly opts in)
  *
- * > "A conservative home default: benign: autonomous, config:
- * > operator + confirm, destructive: operator, sensitive: never."
- *
- * Plus `read: autonomous` — read-tier admin queries are not state-changing
- * (`ADMIN_COMMANDS` reserves the tier but no command currently uses it;
- * `get_node_status` / `get_telemetry` are the read tools). The default
- * applies **only** when neither the literal `"home"` key nor the home
- * node's advertised name (case-insensitive) is present in `adminPolicy`.
+ * Operators tighten or loosen by pinning specific tiers in `adminPolicy`
+ * (e.g. `{"rocky-ridge":{"destructive":"never"}}` to bar reboot on that
+ * one node). The `"home"` key + the home node's advertised name still
+ * win for the home node specifically.
  *
  * ### Case-insensitive matching
  *
@@ -46,14 +41,16 @@ import type { RiskTier } from "@dpup/meshcore-mcp";
 import type { Authority } from "../config.js";
 
 /**
- * The conservative home default policy (PRD §8.6). Applies only when neither
- * `"home"` (case-insensitive) nor the home node's advertised name appears in
- * the config's `adminPolicy`.
+ * The conservative default policy (PRD §8.6). Applied as the implicit
+ * floor for every node — operators do not have to pre-configure remote
+ * nodes for the bridge to manage them, and per-tier overrides in
+ * `adminPolicy` only need to name the tiers an operator wants to
+ * tighten or loosen.
  *
  * Exported so a deployment + its tests can reuse the exact same constant
  * rather than re-deriving four lines that drift under maintenance.
  */
-export const CONSERVATIVE_HOME_DEFAULT: Readonly<Record<RiskTier, Authority>> =
+export const CONSERVATIVE_DEFAULT: Readonly<Record<RiskTier, Authority>> =
   Object.freeze({
     read: "autonomous",
     benign: "autonomous",
@@ -61,6 +58,13 @@ export const CONSERVATIVE_HOME_DEFAULT: Readonly<Record<RiskTier, Authority>> =
     sensitive: "never",
     destructive: "operator",
   });
+
+/**
+ * @deprecated Renamed to {@link CONSERVATIVE_DEFAULT} — the value is no
+ * longer home-specific. Kept as an alias for one release to avoid
+ * breaking external callers; remove next major.
+ */
+export const CONSERVATIVE_HOME_DEFAULT = CONSERVATIVE_DEFAULT;
 
 /**
  * The §8 per-node policy lookup the {@link decide} gate consults.
@@ -81,7 +85,7 @@ export interface AdminPolicy {
    * `true` iff `targetNode` is allowlisted (the home node or a key of
    * `adminPolicy`). The home node is always allowlisted.
    */
-  isAllowlisted(targetNode: string): boolean;
+  isAllowlisted(targetNode?: string): boolean;
 }
 
 /** Inputs to {@link createAdminPolicy}. */
@@ -121,7 +125,7 @@ export function createAdminPolicy(inputs: AdminPolicyInputs): AdminPolicy {
   // explicit entry under the home node's advertised name, then an
   // explicit `"home"` literal, then the §8.6 conservative default.
   const homePolicy: Partial<Record<RiskTier, Authority>> =
-    folded.get(homeKey) ?? folded.get("home") ?? CONSERVATIVE_HOME_DEFAULT;
+    folded.get(homeKey) ?? folded.get("home") ?? CONSERVATIVE_DEFAULT;
 
   const isHome = (targetNode: string): boolean => {
     return targetNode.trim().toLowerCase() === homeKey;
@@ -137,14 +141,18 @@ export function createAdminPolicy(inputs: AdminPolicyInputs): AdminPolicy {
   return {
     required(targetNode: string, tier: RiskTier): Authority {
       const entry = lookupEntry(targetNode);
-      if (entry === undefined) return "never"; // not allowlisted ⇒ never
-      const value = entry[tier];
-      if (value === undefined) return "never"; // unspecified tier ⇒ never
-      return value;
+      // No per-node entry ⇒ fall back to the conservative default. Every
+      // node is implicitly reachable; operators tighten or loosen by
+      // pinning specific tiers in `adminPolicy`.
+      const tierValue = entry?.[tier] ?? CONSERVATIVE_DEFAULT[tier];
+      return tierValue;
     },
-    isAllowlisted(targetNode: string): boolean {
-      if (isHome(targetNode)) return true; // home is always allowlisted
-      return folded.has(targetNode.trim().toLowerCase());
+    isAllowlisted(): boolean {
+      // Implicit allowlist — every node is reachable; the per-tier
+      // `required` value is what gates each call. Kept for interface
+      // stability with `withAdminAuthz`'s pipeline; consider removing
+      // in a future cleanup.
+      return true;
     },
   };
 }

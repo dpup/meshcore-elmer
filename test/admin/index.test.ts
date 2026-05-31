@@ -463,7 +463,11 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     expect(audit[0]?.params).toBe(REDACTED_MARKER);
   });
 
-  it("non-allowlisted target node rejects", async () => {
+  it("implicit allowlist: an unconfigured remote node uses the conservative default tier policy", async () => {
+    // No entry for `unknown-node` in adminPolicy. The conservative
+    // default applies — `destructive` falls back to `"operator"`, so a
+    // verified admin-channel post (operator authority) reaches the
+    // inner executor.
     const { executor: inner, calls } = recordingExecutor();
     const { wrap, audit } = buildWrap(
       { "rocky-ridge": { destructive: "operator" } },
@@ -477,13 +481,41 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
       CTX_ADMIN_CHANNEL,
     );
 
+    expect(result.content).not.toMatch(/^error:/);
+    expect(calls).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      decision: "allow",
+      requiredAuthority: "operator",
+      targetNode: "unknown-node",
+    });
+  });
+
+  it("conservative-default sensitive tier (`never`) still rejects on an unconfigured node — set-admin-password is the canonical case", async () => {
+    // The implicit allowlist does NOT widen sensitive-tier access. A
+    // device-side credential rewrite (`set-admin-password`) on an
+    // unconfigured node still requires the operator to explicitly opt
+    // that node's `sensitive` tier into something other than `never`.
+    const { executor: inner, calls } = recordingExecutor();
+    const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
+
+    const result = await wrap(
+      "admin_command",
+      {
+        target_node: "unknown-node",
+        command: "set-admin-password",
+        params: { password: "supersecret" },
+      },
+      CTX_ADMIN_CHANNEL,
+    );
+
     expect(result.content).toMatch(/^error: admin_command rejected:/);
-    expect(result.content).toMatch(/not on the admin node allowlist/);
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
+      tier: "sensitive",
       requiredAuthority: "never",
     });
+    expect(audit[0]?.params).toBe(REDACTED_MARKER);
   });
 
   it("unknown command rejects with tier=unknown + requiredAuthority=unknown", async () => {

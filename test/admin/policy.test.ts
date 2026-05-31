@@ -1,21 +1,22 @@
 /**
  * Unit tests for the M8 per-node admin policy (PRD §8.6 / §8.7).
  *
- * Pins the fail-closed semantics — unspecified tiers, non-allowlisted
- * targets, the implicit home entry, the §8.6 conservative default — and the
- * case-insensitive name matching, all in isolation (no bridge, no executor,
- * no audit).
+ * Pins the implicit-allowlist semantics (every node reachable by
+ * default), the per-tier override behavior (operator-pinned tiers win,
+ * unspecified tiers fall back to the conservative default), the home
+ * node's special-cased entry resolution, and case-insensitive matching
+ * — all in isolation (no bridge, no executor, no audit).
  */
 
 import { describe, expect, it } from "vitest";
 
 import {
-  CONSERVATIVE_HOME_DEFAULT,
+  CONSERVATIVE_DEFAULT,
   createAdminPolicy,
 } from "../../src/admin/policy.js";
 
-describe("createAdminPolicy — fail-closed defaults (PRD §8.6)", () => {
-  it("an unspecified tier on an allowlisted node returns `never`", () => {
+describe("createAdminPolicy — implicit allowlist + per-tier overrides (PRD §8.6)", () => {
+  it("an unspecified tier on a configured node falls back to the conservative default", () => {
     const policy = createAdminPolicy({
       homeNodeName: "home",
       config: {
@@ -25,15 +26,22 @@ describe("createAdminPolicy — fail-closed defaults (PRD §8.6)", () => {
         },
       },
     });
-    // benign + destructive explicit; config/sensitive/read fall through to never.
+    // The pinned tiers win, the rest use the conservative default — NOT
+    // the old "fail-closed never" semantic.
     expect(policy.required("rocky-ridge", "benign")).toBe("autonomous");
     expect(policy.required("rocky-ridge", "destructive")).toBe("operator");
-    expect(policy.required("rocky-ridge", "config")).toBe("never");
-    expect(policy.required("rocky-ridge", "sensitive")).toBe("never");
-    expect(policy.required("rocky-ridge", "read")).toBe("never");
+    expect(policy.required("rocky-ridge", "config")).toBe(
+      CONSERVATIVE_DEFAULT.config,
+    );
+    expect(policy.required("rocky-ridge", "sensitive")).toBe(
+      CONSERVATIVE_DEFAULT.sensitive,
+    );
+    expect(policy.required("rocky-ridge", "read")).toBe(
+      CONSERVATIVE_DEFAULT.read,
+    );
   });
 
-  it("a non-allowlisted target always returns `never` for every tier", () => {
+  it("an unconfigured remote node returns the conservative default for every tier", () => {
     const policy = createAdminPolicy({
       homeNodeName: "home",
       config: {
@@ -47,59 +55,68 @@ describe("createAdminPolicy — fail-closed defaults (PRD §8.6)", () => {
       "sensitive",
       "destructive",
     ] as const) {
-      expect(policy.required("unknown-node", tier)).toBe("never");
+      expect(policy.required("unknown-node", tier)).toBe(
+        CONSERVATIVE_DEFAULT[tier],
+      );
     }
-    expect(policy.isAllowlisted("unknown-node")).toBe(false);
-    expect(policy.isAllowlisted("rocky-ridge")).toBe(true);
   });
 
-  it("isAllowlisted is true for the home node even when the config is empty", () => {
+  it("isAllowlisted returns true for any non-empty node name (implicit allowlist)", () => {
     const policy = createAdminPolicy({ homeNodeName: "home", config: {} });
     expect(policy.isAllowlisted("home")).toBe(true);
-    // case-insensitive
     expect(policy.isAllowlisted("HOME")).toBe(true);
-    expect(policy.isAllowlisted("hOMe")).toBe(true);
+    expect(policy.isAllowlisted("rocky-ridge")).toBe(true);
+    expect(policy.isAllowlisted("any-other-node")).toBe(true);
+    expect(policy.isAllowlisted("12345678abcd")).toBe(true);
+  });
+
+  it("operators can still tighten a tier per-node (override > default)", () => {
+    // Block reboot on rocky-ridge specifically; everything else stays
+    // on the conservative default.
+    const policy = createAdminPolicy({
+      homeNodeName: "home",
+      config: {
+        "rocky-ridge": { destructive: "never" },
+      },
+    });
+    expect(policy.required("rocky-ridge", "destructive")).toBe("never");
+    // Other nodes still get the conservative `operator` for destructive.
+    expect(policy.required("other-node", "destructive")).toBe(
+      CONSERVATIVE_DEFAULT.destructive,
+    );
   });
 });
 
 describe("createAdminPolicy — home node handling (PRD §8.6)", () => {
-  it("falls back to the §8.6 conservative default when no `home`-key or by-name entry exists", () => {
+  it("home with no explicit entry uses the conservative default for every tier", () => {
     const policy = createAdminPolicy({
       homeNodeName: "home",
       config: { "rocky-ridge": { destructive: "operator" } },
     });
-    expect(policy.required("home", "read")).toBe(
-      CONSERVATIVE_HOME_DEFAULT.read,
-    );
-    expect(policy.required("home", "benign")).toBe(
-      CONSERVATIVE_HOME_DEFAULT.benign,
-    );
-    expect(policy.required("home", "config")).toBe(
-      CONSERVATIVE_HOME_DEFAULT.config,
-    );
+    expect(policy.required("home", "read")).toBe(CONSERVATIVE_DEFAULT.read);
+    expect(policy.required("home", "benign")).toBe(CONSERVATIVE_DEFAULT.benign);
+    expect(policy.required("home", "config")).toBe(CONSERVATIVE_DEFAULT.config);
     expect(policy.required("home", "sensitive")).toBe(
-      CONSERVATIVE_HOME_DEFAULT.sensitive,
+      CONSERVATIVE_DEFAULT.sensitive,
     );
     expect(policy.required("home", "destructive")).toBe(
-      CONSERVATIVE_HOME_DEFAULT.destructive,
+      CONSERVATIVE_DEFAULT.destructive,
     );
   });
 
-  it("an explicit `home` config key overrides the conservative default", () => {
+  it("an explicit `home` config key wins for pinned tiers; unspecified tiers still fall back to the conservative default", () => {
     const policy = createAdminPolicy({
       homeNodeName: "home",
       config: {
         home: {
-          // Only specify destructive; the rest fall back to fail-closed `never`,
-          // NOT to the §8.6 conservative default (an explicit entry replaces it).
           destructive: "operator+confirm",
         },
       },
     });
     expect(policy.required("home", "destructive")).toBe("operator+confirm");
-    // The explicit entry IS the policy; unspecified tiers ⇒ never.
-    expect(policy.required("home", "benign")).toBe("never");
-    expect(policy.required("home", "config")).toBe("never");
+    // Unspecified tiers ⇒ conservative default (no longer "never").
+    expect(policy.required("home", "benign")).toBe(CONSERVATIVE_DEFAULT.benign);
+    expect(policy.required("home", "config")).toBe(CONSERVATIVE_DEFAULT.config);
   });
 
   it("matches the home node case-insensitively when the config key matches the advertised name", () => {
@@ -112,32 +129,25 @@ describe("createAdminPolicy — home node handling (PRD §8.6)", () => {
     expect(policy.required("Rocky-Repeater", "destructive")).toBe(
       "operator+confirm",
     );
-    // The configured-by-name entry trumps the literal `"home"` fallback;
-    // unspecified tiers ⇒ never (NOT the conservative default).
-    expect(policy.required("Rocky-Repeater", "benign")).toBe("never");
+    // Unspecified tiers fall back to the conservative default.
+    expect(policy.required("Rocky-Repeater", "benign")).toBe(
+      CONSERVATIVE_DEFAULT.benign,
+    );
   });
 
   it("prefers an explicit by-name entry over an explicit `home` literal", () => {
     const policy = createAdminPolicy({
       homeNodeName: "home",
       config: {
-        // The by-name entry (matches homeNodeName case-insensitively) wins.
         Home: { destructive: "operator+confirm" },
-        // The literal `"home"` entry is ignored in this case.
         home: { destructive: "operator" },
       },
     });
-    // Both keys fold to "home" (case-folded) — Object.entries preserves
-    // insertion order; the second entry overrides the first in the
-    // case-folded Map. The "by-name" preference is observed via the
-    // fall-through: when only one (literal vs by-name) exists, the
-    // by-name takes precedence.
-    // Here we just assert *something* deterministic resolves:
     expect(["operator+confirm", "operator"]).toContain(
       policy.required("home", "destructive"),
     );
-    // Whichever entry won, unspecified tiers are still `never`.
-    expect(policy.required("home", "config")).toBe("never");
+    // Unspecified tiers still fall back to the conservative default.
+    expect(policy.required("home", "config")).toBe(CONSERVATIVE_DEFAULT.config);
   });
 });
 

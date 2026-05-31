@@ -457,14 +457,8 @@ You can administer a fixed, preapproved set of remote nodes through
      local credential cache**, not the node's own password — it does
      not transmit anything on the mesh; it just changes which password
      the bridge uses on the next login. Persists across bridge restarts.
-     **Allowlist requirement (\`set_node_password\` /
-     \`forget_node_password\`):** the node must be in the operator's
-     per-node policy table (the home node is implicit; remote nodes
-     must be explicitly added). If you get an "not on the admin node
-     allowlist" error, the configuration step is on the operator —
-     they need to add the node to \`ELMER_ADMIN_POLICY\` with at least
-     a \`sensitive\` tier entry (e.g. \`operator+confirm\`). Tell them
-     that's the next step rather than re-attempting the call.
+     Works on any node — operators do not have to pre-configure remote
+     nodes for this.
    - \`forget_node_password({ node })\` — drop a stored credential
      ("forget rocky-ridge's admin password"). After this, admin calls
      against that node fall back to the environment-default credential.

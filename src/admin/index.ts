@@ -201,11 +201,11 @@ type GatedToolHandler = (gate: GateCtx) => Promise<ToolResult>;
  *
  *  1. Parse the agent's input.
  *  2. Tier-classify (`ADMIN_COMMANDS`); unknown ⇒ reject.
- *  3. Allowlist-check the target (`policy.isAllowlisted`); not on the
- *     list ⇒ reject (PRD §8.7).
- *  4. Resolve turn authority + look up `policy.required(target, tier)`.
- *  5. `decide` → allow / confirm / reject.
- *  6. Allow ⇒ dispatch; confirm ⇒ M7 confirmer; reject ⇒ audit + error.
+ *  3. Resolve turn authority + look up `policy.required(target, tier)`
+ *     — for any node not in `adminPolicy` this falls back to the
+ *     conservative default (the implicit allowlist).
+ *  4. `decide` → allow / confirm / reject.
+ *  5. Allow ⇒ dispatch; confirm ⇒ M7 confirmer; reject ⇒ audit + error.
  *
  * Every branch writes one {@link AdminAuditRecord}. Never throws.
  */
@@ -259,29 +259,12 @@ const handleAdminCommand: GatedToolHandler = async (gate) => {
   // the type narrows that way and asserting non-null would be a lie.
   const tier: RiskTier = tierOf(command) ?? "read";
 
-  // ---- step 2: target allowlist ------------------------------------------
-  if (!inputs.policy.isAllowlisted(targetNode)) {
-    const reason =
-      `target "${targetNode}" is not on the admin node allowlist ` +
-      `(home is implicit; remote nodes must be configured)`;
-    const resolved = resolveTurnAuthority(ctx, resolveOpts);
-    safeAudit(inputs, {
-      ts: 0,
-      targetNode,
-      command,
-      tier,
-      params,
-      ...authorityFields(resolved),
-      requiredAuthority: "never",
-      decision: "rejected",
-      rejectReason: reason,
-      trigger: triggerOf(ctx),
-      outcome: "rejected",
-    });
-    return errorResult(`admin_command rejected: ${reason}`);
-  }
-
-  // ---- steps 3-5: authority + policy + decide ----------------------------
+  // ---- steps 2-4: authority + policy + decide ----------------------------
+  // Every node is implicitly reachable (`policy.isAllowlisted` returns
+  // true for any non-empty name); per-tier values from `policy.required`
+  // — backed by the conservative default for nodes the operator did not
+  // pin — decide what authority each call needs. The supervisor-era
+  // "must explicitly allowlist remote nodes" gate is gone.
   const resolved = resolveTurnAuthority(ctx, resolveOpts);
   const requiredAuthority = inputs.policy.required(targetNode, tier);
   const baseRec = {
@@ -377,20 +360,25 @@ function makeChannelJoinGate(
 /**
  * Gate `set_node_password` / `forget_node_password` (PRD §8.4 extended,
  * Phase 2 of the trusted-operators spec). Both tools take `{ node }`
- * and target a single remote (or home) node; both write to
- * `meshcore-mcp`'s **bridge-side credential store** — no mesh traffic,
- * no device-side mutation, but a wrong credential is unrecoverable
- * without operator action so the §8 gate applies.
+ * and write to `meshcore-mcp`'s **bridge-side credential store** —
+ * no mesh traffic, no device-side mutation. The stored credential is
+ * the login password the bridge uses to admin or read telemetry from
+ * the node; it is *not* the node's own password.
  *
- *  1. Parse `node` from the agent's input.
- *  2. Allowlist-check the target (same fail-closed posture as
- *     `admin_command`; an unconfigured node ⇒ "never").
- *  3. `policy.required(node, "sensitive")` — the conservative home
- *     default for sensitive tier is `never`, so operators who want to
- *     use these tools against a node must explicitly opt that node's
- *     sensitive tier into `operator+confirm` (or `operator`) in
- *     `ELMER_ADMIN_POLICY`.
- *  4. Standard `runGateDecision` pipeline.
+ * The per-node policy table is **not consulted** for these tools. Both
+ * are hardcoded to `operator+confirm` regardless of node:
+ *
+ *  - They affect bridge-local cache only; nothing on the device changes.
+ *  - They are locally reversible — a wrong stored credential is undone
+ *    by `forget_node_password` or by setting the right one.
+ *  - The original Phase 2 spec for these tools specified the hardcoded
+ *    tier; this matches that.
+ *
+ * Operators do NOT have to pre-configure a node for the bridge to
+ * remember credentials for it. (Device-side `admin_command set-admin-
+ * password` — which actually rewrites the node's password — still
+ * routes through the per-node policy, where the conservative default
+ * for sensitive tier remains `never`.)
  *
  * Every branch writes one {@link AdminAuditRecord}. The default-deny
  * audit redaction (`src/admin/audit.ts`) strips any params /
@@ -423,26 +411,6 @@ function makeCredentialGate(
     }
     const node = targetNode.trim();
 
-    if (!inputs.policy.isAllowlisted(node)) {
-      const reason =
-        `target "${node}" is not on the admin node allowlist ` +
-        `(home is implicit; remote nodes must be configured)`;
-      const resolved = resolveTurnAuthority(ctx, resolveOpts);
-      safeAudit(inputs, {
-        ts: 0,
-        targetNode: node,
-        command,
-        tier: "sensitive",
-        ...authorityFields(resolved),
-        requiredAuthority: "never",
-        decision: "rejected",
-        rejectReason: reason,
-        trigger: triggerOf(ctx),
-        outcome: "rejected",
-      });
-      return errorResult(`${command} rejected: ${reason}`);
-    }
-
     const resolved = resolveTurnAuthority(ctx, resolveOpts);
     const baseRec = {
       ts: 0 as const,
@@ -450,7 +418,7 @@ function makeCredentialGate(
       command,
       tier: "sensitive" as const,
       ...authorityFields(resolved),
-      requiredAuthority: inputs.policy.required(node, "sensitive"),
+      requiredAuthority: "operator+confirm" as const,
       trigger: triggerOf(ctx),
     };
 
