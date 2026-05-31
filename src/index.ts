@@ -700,7 +700,6 @@ export async function main(): Promise<BootHandles> {
     eventLog,
     recordOutcome: loggedRecordOutcome,
     messageMaxChars: config.messageMaxChars,
-    adminCatalogue,
   });
 
   // M8: read the home node's advertised name once at startup — the
@@ -912,6 +911,7 @@ export async function main(): Promise<BootHandles> {
           ? undefined
           : { name: config.adminChannel, index: adminChannelIdx },
       memoryEnabled: !config.disableMemory,
+      adminCatalogue,
     }),
   });
   state = persistIfChanged(config.stateFile, state, { ...state, agentId });

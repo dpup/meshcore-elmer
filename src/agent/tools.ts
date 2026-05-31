@@ -108,20 +108,6 @@ export interface CreateToolsInputs {
    * `config.messageMaxChars` from {@link ElmerConfig}.
    */
   messageMaxChars?: number;
-  /**
-   * The admin-command catalogue baked into the `admin_command` tool's
-   * description at boot — one line per enumerated meshcore-mcp command
-   * (`  • <name> [<tier>, <scope>] — <params>`). Built once at startup
-   * via {@link buildAdminCatalogue} and threaded here so the agent sees
-   * the full surface in its tool registry on every turn instead of
-   * guessing at command names.
-   *
-   * Optional so tests can omit it; absent ⇒ the tool description carries
-   * only the static "e.g. `reboot`, `set-radio`" example seed (the
-   * pre-catalogue behavior). Production wires the live catalogue from
-   * {@link buildAdminCatalogue} in `src/index.ts`.
-   */
-  adminCatalogue?: string;
 }
 
 /** The shape {@link createTools} returns — the registry + dispatcher pair. */
@@ -146,7 +132,6 @@ export interface CreatedTools {
 export function createTools(inputs: CreateToolsInputs): CreatedTools {
   const messageMaxChars = inputs.messageMaxChars ?? Infinity;
   const sendMeshMessageDef = buildSendMeshMessageDef(messageMaxChars);
-  const adminCommandDef = buildAdminCommandDef(inputs.adminCatalogue);
   const tools: CustomToolDef[] = [
     GET_NODE_STATUS_DEF,
     GET_CONTACTS_DEF,
@@ -154,7 +139,7 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
     GET_RECENT_ACTIVITY_DEF,
     GET_TELEMETRY_DEF,
     sendMeshMessageDef,
-    adminCommandDef,
+    ADMIN_COMMAND_DEF,
     JOIN_CHANNEL_DEF,
     JOIN_HASHTAG_CHANNEL_DEF,
     SET_NODE_PASSWORD_DEF,
@@ -347,57 +332,47 @@ function buildSendMeshMessageDef(messageMaxChars: number): CustomToolDef {
 }
 
 /**
- * Build the `admin_command` tool def. When a catalogue is supplied (the
- * boot-time path; see {@link CreateToolsInputs.adminCatalogue}), the
- * full list of enumerated meshcore-mcp commands is appended to the
- * description so the agent sees every name, tier, and param shape on
- * every turn. Without a catalogue (tests), the description carries
- * only the static example seed — keeping the test corpus stable.
- *
- * The catalogue is appended at the end so the seed prose stays at the
- * top of the prompt-cache prefix; only the catalogue lines change as
- * meshcore-mcp's registry evolves.
+ * `admin_command` tool def. The Anthropic API caps `tools[].description`
+ * at 1024 chars, so the catalogue (which is ~4.4 KB at meshcore-mcp
+ * 0.1.4) lives in the **system prompt body** instead — see
+ * `src/agent/prompt.ts`'s `{{ADMIN_CATALOGUE_SECTION}}` interpolation.
+ * This description stays compact and points the agent at that section.
  */
-function buildAdminCommandDef(catalogue?: string): CustomToolDef {
-  const seed =
+const ADMIN_COMMAND_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.ADMIN_COMMAND,
+  description:
     "Run one admin command on a node. `target_node` is the home node " +
-    "or a remote (name or hex prefix). `command` is the command name, " +
-    "`params` is its param object. Set `dryRun: true` for a preview " +
-    "without contacting the device.";
-  const description =
-    catalogue !== undefined && catalogue !== ""
-      ? `${seed}\n\nAvailable commands (\`name [tier, scope] — params\`):\n${catalogue}`
-      : seed;
-  return {
-    type: "custom",
-    name: TOOL_NAMES.ADMIN_COMMAND,
-    description,
-    input_schema: {
-      type: "object",
-      properties: {
-        target_node: {
-          type: "string",
-          description:
-            "Node identifier: home node name, or a remote's name / hex public-key prefix.",
-        },
-        command: {
-          type: "string",
-          description:
-            "The admin command name (e.g. `reboot`, `set-radio`, `set-tx-power`).",
-        },
-        params: {
-          type: "object",
-          description: "Per-command params.",
-        },
-        dryRun: {
-          type: "boolean",
-          description: "If true, return a preview without contacting the device.",
-        },
+    "or a remote (name or hex prefix). `command` is the command name " +
+    "(see the admin command catalogue section in your system prompt " +
+    "for the full list with tier + scope + params). `params` is the " +
+    "per-command param object. Set `dryRun: true` for a preview " +
+    "without contacting the device.",
+  input_schema: {
+    type: "object",
+    properties: {
+      target_node: {
+        type: "string",
+        description:
+          "Node identifier: home node name, or a remote's name / hex public-key prefix.",
       },
-      required: ["target_node", "command"],
+      command: {
+        type: "string",
+        description:
+          "The admin command name. See the catalogue in your system prompt.",
+      },
+      params: {
+        type: "object",
+        description: "Per-command params.",
+      },
+      dryRun: {
+        type: "boolean",
+        description: "If true, return a preview without contacting the device.",
+      },
     },
-  };
-}
+    required: ["target_node", "command"],
+  },
+};
 
 const JOIN_CHANNEL_DEF: CustomToolDef = {
   type: "custom",

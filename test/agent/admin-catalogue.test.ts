@@ -24,6 +24,7 @@ import { describe, expect, it } from "vitest";
 import { ADMIN_COMMANDS } from "@dpup/meshcore-mcp";
 
 import { buildAdminCatalogue } from "../../src/agent/admin-catalogue.js";
+import { buildSystemPrompt } from "../../src/agent/prompt.js";
 import { createTools } from "../../src/agent/tools.js";
 import { withAdminAuthz } from "../../src/admin/index.js";
 import { createAdminPolicy } from "../../src/admin/policy.js";
@@ -84,14 +85,17 @@ describe("buildAdminCatalogue", () => {
 });
 
 // ---------------------------------------------------------------------------
-// (2) createTools bakes catalogue into admin_command description
+// (2) admin_command tool description fits Anthropic's 1024-char cap and
+// points at the system-prompt catalogue (the actual list lives there,
+// not in the tool description, because the API rejects descriptions
+// over 1024 chars and the catalogue is ~4 KB).
 // ---------------------------------------------------------------------------
 
 /** Stub MCP client — none of the tests in this file dispatch device calls. */
 const STUB_MCP = {} as unknown as MeshcoreMcpClient;
 
 describe("createTools — admin_command description", () => {
-  it("omits the catalogue when adminCatalogue is undefined (legacy seed only)", () => {
+  it("stays well under the Anthropic API's 1024-char `tools[].description` cap", () => {
     const { tools } = createTools({
       mcp: STUB_MCP,
       eventLog: new EventLog(new SimClock()),
@@ -99,35 +103,60 @@ describe("createTools — admin_command description", () => {
     });
     const admin = tools.find((t) => t.name === "admin_command");
     expect(admin?.description).toBeDefined();
-    expect(admin?.description).not.toContain("Available commands");
+    expect(admin?.description?.length).toBeLessThanOrEqual(1024);
+  });
+
+  it("points the agent at the system-prompt catalogue rather than embedding the list", () => {
+    const { tools } = createTools({
+      mcp: STUB_MCP,
+      eventLog: new EventLog(new SimClock()),
+      recordOutcome: () => {},
+    });
+    const admin = tools.find((t) => t.name === "admin_command");
+    expect(admin?.description).toContain("system prompt");
+    // The catalogue itself must NOT be inlined here — it's load-bearing
+    // that the description stays under 1024 chars, and the catalogue
+    // would blow that budget on its own.
     expect(admin?.description).not.toContain("• reboot");
   });
+});
 
-  it("appends the catalogue under an `Available commands` header when supplied", () => {
-    const catalogue = buildAdminCatalogue();
-    const { tools } = createTools({
-      mcp: STUB_MCP,
-      eventLog: new EventLog(new SimClock()),
-      recordOutcome: () => {},
-      adminCatalogue: catalogue,
-    });
-    const admin = tools.find((t) => t.name === "admin_command");
-    expect(admin?.description).toBeDefined();
-    expect(admin?.description).toContain("Available commands");
-    expect(admin?.description).toContain(catalogue);
-    // The seed text still leads — keeps the prompt-cache prefix stable.
-    expect(admin?.description?.startsWith("Run one admin command")).toBe(true);
+// ---------------------------------------------------------------------------
+// (2b) buildSystemPrompt — catalogue is interpolated into §Remote node
+// administration when supplied.
+// ---------------------------------------------------------------------------
+
+describe("buildSystemPrompt — admin catalogue section", () => {
+  const baseInputs = {
+    messageMaxChars: 142,
+    homeNodeName: "home-node",
+    adminChannel: { name: "elmer-admin", index: 7 },
+    memoryEnabled: false,
+  };
+
+  it("omits the catalogue subsection when adminCatalogue is undefined", () => {
+    const prompt = buildSystemPrompt(baseInputs);
+    expect(prompt).not.toContain("Admin command catalogue");
+    expect(prompt).not.toContain("• reboot");
   });
 
-  it("falls back to the seed when adminCatalogue is the empty string", () => {
-    const { tools } = createTools({
-      mcp: STUB_MCP,
-      eventLog: new EventLog(new SimClock()),
-      recordOutcome: () => {},
-      adminCatalogue: "",
-    });
-    const admin = tools.find((t) => t.name === "admin_command");
-    expect(admin?.description).not.toContain("Available commands");
+  it("inserts the catalogue subsection when adminCatalogue is supplied", () => {
+    const catalogue = buildAdminCatalogue();
+    const prompt = buildSystemPrompt({ ...baseInputs, adminCatalogue: catalogue });
+    expect(prompt).toContain("### Admin command catalogue");
+    expect(prompt).toContain(catalogue);
+    expect(prompt).toContain("• set-path-hash-mode");
+    // The catalogue lands inside §Remote node administration — verify
+    // it appears AFTER the remote-admin heading.
+    const adminIdx = prompt.indexOf("## Remote node administration");
+    const catalogueIdx = prompt.indexOf("### Admin command catalogue");
+    expect(adminIdx).toBeGreaterThan(-1);
+    expect(catalogueIdx).toBeGreaterThan(adminIdx);
+  });
+
+  it("falls back to no catalogue subsection for empty-string adminCatalogue", () => {
+    const prompt = buildSystemPrompt({ ...baseInputs, adminCatalogue: "" });
+    expect(prompt).not.toContain("Admin command catalogue");
   });
 });
 

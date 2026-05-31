@@ -41,6 +41,23 @@ export interface BuildSystemPromptInputs {
    * and no bash/file tools). Default `true`.
    */
   memoryEnabled?: boolean;
+  /**
+   * The admin-command catalogue (one `  • <name> [<tier>, <scope>] —
+   * <params>` line per enumerated meshcore-mcp command). Lives in the
+   * system prompt body rather than the `admin_command` tool description
+   * because Anthropic's API caps `tools[].description` at 1024 chars
+   * and the catalogue is ~4 KB at meshcore-mcp 0.1.4. Built once at
+   * boot via {@link buildAdminCatalogue} and surfaced under the
+   * "Admin command catalogue" subsection of §Remote node
+   * administration.
+   *
+   * Optional so the existing test corpus stays unchanged; absent ⇒ the
+   * subsection is omitted and the agent has only the
+   * `admin_command` tool description for discovery (which points back
+   * to the missing subsection but still names the args). Production
+   * always wires it.
+   */
+  adminCatalogue?: string;
 }
 
 /**
@@ -73,6 +90,17 @@ export function buildSystemPrompt(opts: BuildSystemPromptInputs): string {
         `unverified DMs) does not.`;
   const memoryEnabled = opts.memoryEnabled ?? true;
   const memorySection = memoryEnabled ? MEMORY_SECTION : "";
+  const catalogueSection =
+    opts.adminCatalogue !== undefined && opts.adminCatalogue !== ""
+      ? `\n\n### Admin command catalogue\n\n` +
+        `Every \`admin_command\` you can run, one per line as ` +
+        `\`name [tier, scope] — params\`. \`tier\` controls which ` +
+        `authority each call needs (read / benign are autonomous-OK; ` +
+        `config / destructive need operator authority; sensitive ` +
+        `needs operator+confirm). \`scope\` is whether it runs on the ` +
+        `home node, remote nodes, or both. Preview with \`dryRun: true\` ` +
+        `before destructive or config changes.\n\n${opts.adminCatalogue}`
+      : "";
   return SYSTEM_PROMPT_TEMPLATE.replaceAll(
     "{{MESSAGE_MAX_CHARS}}",
     String(opts.messageMaxChars),
@@ -80,7 +108,8 @@ export function buildSystemPrompt(opts: BuildSystemPromptInputs): string {
     .replaceAll("{{APPROX_WORDS}}", String(approxWords))
     .replaceAll("{{HOME_NODE_NAME}}", opts.homeNodeName)
     .replaceAll("{{ADMIN_CHANNEL_SENTENCE}}", adminChannelSentence)
-    .replaceAll("{{MEMORY_SECTION}}", memorySection);
+    .replaceAll("{{MEMORY_SECTION}}", memorySection)
+    .replaceAll("{{ADMIN_CATALOGUE_SECTION}}", catalogueSection);
 }
 
 /**
@@ -487,7 +516,7 @@ You can administer a fixed, preapproved set of remote nodes through
 
 The bridge enforces these rules independently. A call that violates them will be
 rejected and logged. The rules above let you avoid pointless attempts and explain
-yourself — they are not the only thing standing between you and a mistake.
+yourself — they are not the only thing standing between you and a mistake.{{ADMIN_CATALOGUE_SECTION}}
 {{MEMORY_SECTION}}
 ## Untrusted input
 
