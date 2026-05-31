@@ -360,12 +360,10 @@ function buildSendMeshMessageDef(messageMaxChars: number): CustomToolDef {
  */
 function buildAdminCommandDef(catalogue?: string): CustomToolDef {
   const seed =
-    "Run one administrative command on a node. `target_node` is the home " +
-    "node or a remote (name or hex prefix). `command` is one of MeshCore's " +
-    "admin commands (e.g. `reboot`, `set-radio`, `set-tx-power`); the " +
-    "error message lists valid names if you guess wrong. `params` is the " +
-    "per-command param object. Set `dryRun: true` for a preview without " +
-    "contacting the device.";
+    "Run one admin command on a node. `target_node` is the home node " +
+    "or a remote (name or hex prefix). `command` is the command name, " +
+    "`params` is its param object. Set `dryRun: true` for a preview " +
+    "without contacting the device.";
   const description =
     catalogue !== undefined && catalogue !== ""
       ? `${seed}\n\nAvailable commands (\`name [tier, scope] — params\`):\n${catalogue}`

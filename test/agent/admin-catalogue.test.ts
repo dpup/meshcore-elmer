@@ -116,7 +116,7 @@ describe("createTools — admin_command description", () => {
     expect(admin?.description).toContain("Available commands");
     expect(admin?.description).toContain(catalogue);
     // The seed text still leads — keeps the prompt-cache prefix stable.
-    expect(admin?.description?.startsWith("Run one administrative")).toBe(true);
+    expect(admin?.description?.startsWith("Run one admin command")).toBe(true);
   });
 
   it("falls back to the seed when adminCatalogue is the empty string", () => {
