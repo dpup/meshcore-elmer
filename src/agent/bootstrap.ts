@@ -101,7 +101,7 @@ export async function ensureAgent(
     // agent version via `beta.agents.versions.create` when the fingerprint
     // diverges from the retrieved agent. See the drift caveat above.
     const existing = await client.beta.agents.retrieve(inputs.agentId);
-    warnOnToolDrift(existing, inputs.tools);
+    warnOnToolDrift(existing, inputs.tools, inputs.enableAgentToolset === true);
     return existing.id;
   }
   const customTools = inputs.tools.map((t) => ({
@@ -138,6 +138,13 @@ export async function ensureAgent(
  * missing/unshaped `tools` field is treated as "no comparison possible"
  * and silently skipped rather than warning falsely.
  *
+ * Also detects whether the `agent_toolset_20260401` wrapper is present on
+ * the retrieved agent and compares its presence against the local
+ * `enableAgentToolset` flag. The custom tool names are unaffected by
+ * flipping `ELMER_DISABLE_MEMORY`, so the name-set comparison alone would
+ * silently miss a memory-toolset presence flip across runs — the operator
+ * would see an agent that can't read `/mnt/memory/` with no warning.
+ *
  * Note: this is **informational, not fail-closed**. The operator may have
  * intentionally pinned an older agent to preserve session memory; we say
  * what we see and let them decide. To mint fresh: clear BOTH the env var
@@ -148,40 +155,63 @@ export async function ensureAgent(
 function warnOnToolDrift(
   existingAgent: unknown,
   localTools: CustomToolDef[],
+  enableAgentToolset: boolean,
 ): void {
   const remoteToolsRaw = (existingAgent as { tools?: unknown }).tools;
   if (!Array.isArray(remoteToolsRaw)) return;
   const remoteNames = new Set<string>();
+  let remoteHasToolset = false;
   for (const t of remoteToolsRaw) {
-    if (
-      t !== null &&
-      typeof t === "object" &&
-      typeof (t as { name?: unknown }).name === "string"
-    ) {
+    if (t === null || typeof t !== "object") continue;
+    if ((t as { type?: unknown }).type === "agent_toolset_20260401") {
+      remoteHasToolset = true;
+    }
+    if (typeof (t as { name?: unknown }).name === "string") {
       remoteNames.add((t as { name: string }).name);
     }
   }
-  if (remoteNames.size === 0) return;
   const localNames = new Set(localTools.map((t) => t.name));
   const missingOnAgent: string[] = [];
   const extraOnAgent: string[] = [];
-  for (const n of localNames) if (!remoteNames.has(n)) missingOnAgent.push(n);
-  for (const n of remoteNames) if (!localNames.has(n)) extraOnAgent.push(n);
-  if (missingOnAgent.length === 0 && extraOnAgent.length === 0) return;
+  // Only run the name-set comparison when the remote returned at least one
+  // named tool — older retrieved shapes that omit names entirely shouldn't
+  // produce a false-positive "everything is missing" warning. The toolset
+  // presence check is independent (it keys off `type`, not `name`) and
+  // always runs.
+  if (remoteNames.size > 0) {
+    for (const n of localNames) if (!remoteNames.has(n)) missingOnAgent.push(n);
+    for (const n of remoteNames) if (!localNames.has(n)) extraOnAgent.push(n);
+  }
+  const toolsetMismatch = remoteHasToolset !== enableAgentToolset;
+  if (
+    missingOnAgent.length === 0 &&
+    extraOnAgent.length === 0 &&
+    !toolsetMismatch
+  ) {
+    return;
+  }
   const agentId = (existingAgent as { id?: unknown }).id;
   const idLabel = typeof agentId === "string" ? agentId : "(unknown)";
   // Multi-line so the remediation order is unambiguous: env var AND state
   // file must both be cleared before the next start — the state file is
   // re-written on every retrieve, so `rm` once before unsetting the env
   // var leaves a stale agentId behind on the next run.
-  process.stderr.write(
-    `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build.\n` +
+  let msg = `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build.\n`;
+  if (toolsetMismatch) {
+    msg += remoteHasToolset
+      ? `  toolset mismatch: agent has agent_toolset_20260401 but local config has memory disabled (ELMER_DISABLE_MEMORY=true)\n`
+      : `  toolset mismatch: local config has memory enabled but agent has no agent_toolset_20260401 — agent cannot read/write /mnt/memory/\n`;
+  }
+  if (missingOnAgent.length > 0 || extraOnAgent.length > 0) {
+    msg +=
       `  missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}\n` +
-      `  extra on agent:   ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}\n` +
-      `  To mint a fresh agent (old session's network memory will be lost):\n` +
-      `    bun run dev:fresh\n` +
-      `  (or manually: unset ELMER_AGENT_ID && rm .elmer-state.json && bun run dev)\n`,
-  );
+      `  extra on agent:   ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}\n`;
+  }
+  msg +=
+    `  To mint a fresh agent (old session's network memory will be lost):\n` +
+    `    bun run dev:fresh\n` +
+    `  (or manually: unset ELMER_AGENT_ID && rm .elmer-state.json && bun run dev)\n`;
+  process.stderr.write(msg);
 }
 
 /**
