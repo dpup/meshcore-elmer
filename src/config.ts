@@ -67,6 +67,25 @@ export interface ElmerConfig {
   environmentId?: string;
   /** The long-lived session id; persisted so a restart reattaches (PRD §10). */
   sessionId?: string;
+  /**
+   * Optional pre-bootstrapped memory store id (`memstore_…`). Same
+   * precedence as the other three Managed Agents ids: env var wins,
+   * state file second, mint third. Absent ⇒ first-run mint OR memory
+   * disabled via {@link disableMemory}.
+   */
+  memoryStoreId?: string;
+  /**
+   * When `true`, the bridge skips memory-store creation and does NOT
+   * enable the agent toolset on agent creation — the agent runs with
+   * custom tools only, no bash/file/grep, no `/mnt/memory/` mount.
+   * Default `false` (memory is on). Useful for tests, for incremental
+   * adoption, and for operators who want to compare behavior with and
+   * without persistent memory.
+   *
+   * Tied to the agent build: flipping this on or off invalidates an
+   * existing agent's tool registry (the drift warning fires).
+   */
+  disableMemory: boolean;
   /** The agent model (PRD §6). Defaults to {@link DEFAULT_MODEL}. */
   model: string;
 
@@ -380,8 +399,13 @@ function parseSupervisorIntervalMs(raw: string | undefined): number {
  *   the subprocess argv/env, carrying the device transport + the secrets
  *   `meshcore-mcp` owns (PRD §8.4); default `[]` / `{}`.
  * - `ELMER_MODEL` — the agent model; default `"claude-sonnet-4-6"`.
- * - `ELMER_AGENT_ID`, `ELMER_ENVIRONMENT_ID`, `ELMER_SESSION_ID` — bootstrap ids,
- *   absent on first run (M2).
+ * - `ELMER_AGENT_ID`, `ELMER_ENVIRONMENT_ID`, `ELMER_SESSION_ID`,
+ *   `ELMER_MEMORY_STORE_ID` — bootstrap ids; absent on first run (M2,
+ *   plus memory store from the M2-extension memory milestone).
+ * - `ELMER_DISABLE_MEMORY` — when `"true"`, skip memory-store creation
+ *   and do NOT register the agent toolset on agent creation. Default
+ *   `false`. Flipping invalidates an existing agent's tool registry
+ *   (the drift warning fires at boot).
  * - `ELMER_ADMIN_POLICY` (JSON) — the per-node tier→authority table (§8.6);
  *   default `{}`.
  * - `ELMER_SUPERVISOR_INTERVAL_MS` — the M6 scheduled-check cadence in ms
@@ -477,6 +501,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     agentId: readVar(env, "ELMER_AGENT_ID"),
     environmentId: readVar(env, "ELMER_ENVIRONMENT_ID"),
     sessionId: readVar(env, "ELMER_SESSION_ID"),
+    memoryStoreId: readVar(env, "ELMER_MEMORY_STORE_ID"),
+    disableMemory: parseBoolean(readVar(env, "ELMER_DISABLE_MEMORY")),
     model,
     mcp: { command, args, env: mcpEnv },
     adminChannel,

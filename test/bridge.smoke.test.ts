@@ -126,10 +126,15 @@ describe("Bridge — live smoke against ManagedAgentSession (gated on ANTHROPIC_
         model: "claude-sonnet-4-6",
         agentId: process.env["ELMER_AGENT_ID"],
         tools,
+        // Smoke runs offline by default — memory disabled to keep the
+        // agent toolset (bash/file tools) out of the live request shape
+        // and to skip the workspace-scoped memory store mint.
+        enableAgentToolset: false,
         system: buildSystemPrompt({
           messageMaxChars: 142,
           homeNodeName: "elmer-smoke",
           adminChannel: { name: "elmer-admin", index: 1 },
+          memoryEnabled: false,
         }),
       });
       const environmentId = await ensureEnvironment(anthropic, {

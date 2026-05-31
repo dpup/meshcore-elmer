@@ -32,6 +32,11 @@ interface FakeSession {
   agent: { id: string };
   archived_at: string | null;
 }
+interface FakeMemoryStore {
+  id: string;
+  name: string;
+  archived_at: string | null;
+}
 
 /**
  * Build a fake structurally compatible with the (narrow) slice of the
@@ -42,11 +47,13 @@ function makeFakeClient(initial: {
   agents: FakeAgent[];
   environments: FakeEnvironment[];
   sessions: FakeSession[];
+  memoryStores?: FakeMemoryStore[];
 }) {
   const archived = {
     agents: new Set<string>(),
     environments: new Set<string>(),
     sessions: new Set<string>(),
+    memoryStores: new Set<string>(),
   };
   const client = {
     beta: {
@@ -80,6 +87,16 @@ function makeFakeClient(initial: {
         },
         archive: async (id: string) => {
           archived.sessions.add(id);
+        },
+      },
+      memoryStores: {
+        list: () => {
+          return (async function* () {
+            for (const m of initial.memoryStores ?? []) yield m;
+          })();
+        },
+        archive: async (id: string) => {
+          archived.memoryStores.add(id);
         },
       },
     },
@@ -177,6 +194,82 @@ describe("cleanupOrphans", () => {
     expect(archived.sessions).toEqual(new Set(["sesn_old", "sesn_stale_on_keep"]));
   });
 
+  it("archives elmer-named memory stores that aren't the keeper (only when keep.memoryStoreId is set)", async () => {
+    const { client, archived } = makeFakeClient({
+      agents: [
+        { id: "agent_keep", name: "meshcore-elmer", archived_at: null },
+      ],
+      environments: [
+        { id: "env_keep", name: "meshcore-elmer-env", archived_at: null },
+      ],
+      sessions: [
+        { id: "sesn_keep", agent: { id: "agent_keep" }, archived_at: null },
+      ],
+      memoryStores: [
+        {
+          id: "memstore_keep",
+          name: "meshcore-elmer-memory",
+          archived_at: null,
+        },
+        {
+          id: "memstore_orphan1",
+          name: "meshcore-elmer-memory",
+          archived_at: null,
+        },
+        {
+          id: "memstore_orphan2",
+          name: "meshcore-elmer-memory",
+          archived_at: null,
+        },
+        {
+          id: "memstore_unrelated",
+          name: "some-other-app",
+          archived_at: null,
+        },
+        {
+          id: "memstore_already_archived",
+          name: "meshcore-elmer-memory",
+          archived_at: "2026-05-01T00:00:00Z",
+        },
+      ],
+    });
+    const counts = await cleanupOrphans(client, {
+      ...keep,
+      memoryStoreId: "memstore_keep",
+    });
+    expect(counts.memoryStores).toBe(2);
+    expect(archived.memoryStores).toEqual(
+      new Set(["memstore_orphan1", "memstore_orphan2"]),
+    );
+  });
+
+  it("does NOT touch any memory store when keep.memoryStoreId is undefined (memory disabled)", async () => {
+    const { client, archived } = makeFakeClient({
+      agents: [
+        { id: "agent_keep", name: "meshcore-elmer", archived_at: null },
+      ],
+      environments: [
+        { id: "env_keep", name: "meshcore-elmer-env", archived_at: null },
+      ],
+      sessions: [
+        { id: "sesn_keep", agent: { id: "agent_keep" }, archived_at: null },
+      ],
+      memoryStores: [
+        {
+          id: "memstore_other_run",
+          name: "meshcore-elmer-memory",
+          archived_at: null,
+        },
+      ],
+    });
+    // memoryStoreId is OMITTED on `keep` — memory is disabled in this run.
+    // The fence keeps us from archiving stores that may belong to a
+    // sibling run that has memory enabled.
+    const counts = await cleanupOrphans(client, keep);
+    expect(counts.memoryStores).toBe(0);
+    expect(archived.memoryStores.size).toBe(0);
+  });
+
   it("returns zero counts and archives nothing when there are no orphans", async () => {
     const { client, archived } = makeFakeClient({
       agents: [
@@ -190,7 +283,12 @@ describe("cleanupOrphans", () => {
       ],
     });
     const counts = await cleanupOrphans(client, keep);
-    expect(counts).toEqual({ agents: 0, environments: 0, sessions: 0 });
+    expect(counts).toEqual({
+      agents: 0,
+      environments: 0,
+      sessions: 0,
+      memoryStores: 0,
+    });
     expect(archived.agents.size).toBe(0);
     expect(archived.environments.size).toBe(0);
     expect(archived.sessions.size).toBe(0);

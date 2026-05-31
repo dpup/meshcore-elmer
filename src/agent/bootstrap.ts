@@ -27,6 +27,13 @@ import type { CustomToolDef } from "./session.js";
 const AGENT_NAME = "meshcore-elmer";
 /** The environment's human-readable name. */
 const ENVIRONMENT_NAME = "meshcore-elmer-env";
+/** The memory store's human-readable name (workspace-scoped). */
+const MEMORY_STORE_NAME = "meshcore-elmer-memory";
+/** Description shown to the agent (auto-injected into the system prompt). */
+const MEMORY_STORE_DESCRIPTION =
+  "Elmer's working memory: tagged episodes (watches, incidents, preferences, lessons, provisioning). " +
+  "One markdown file per episode under /episodes/, with YAML frontmatter for tags + status. " +
+  "Grep by tag, list by date. See the Memory section of the system prompt for the schema and protocol.";
 
 /**
  * Inputs to {@link ensureAgent}. Carries the bits of {@link ElmerConfig} that
@@ -40,10 +47,18 @@ export interface EnsureAgentInputs {
   model: string;
   /** Optional pre-bootstrapped agent id (PRD §9.1) — retrieve-only when set. */
   agentId?: string;
-  /** The custom tools to register on the agent (PRD §7). M3 fills the seven. */
+  /** The custom tools to register on the agent (PRD §7). */
   tools: CustomToolDef[];
   /** Optional system prompt (PRD §6) — drafted at M3 (`prompt.ts`), refined at M5. */
   system?: string;
+  /**
+   * When `true`, register `agent_toolset_20260401` (bash / read / write /
+   * edit / glob / grep) alongside the custom tools. Required for the agent
+   * to read and write memory at `/mnt/memory/…`. Default `false` (custom
+   * tools only). Flipping this for an existing `agentId` produces a tool-
+   * registry drift the warning at boot will surface.
+   */
+  enableAgentToolset?: boolean;
 }
 
 /**
@@ -52,8 +67,12 @@ export interface EnsureAgentInputs {
  * rather than at the first turn). Otherwise creates a fresh agent and logs
  * the new id to stderr — operators persist it back into `ELMER_AGENT_ID`.
  *
- * **Never** registers `betaAgentToolset20260401` — custom tools only (PRD §6,
- * plan §3).
+ * Registers `agent_toolset_20260401` (bash / read / write / edit / glob /
+ * grep) when {@link EnsureAgentInputs.enableAgentToolset} is set — the
+ * agent needs the file tools to read/write its memory store mount. The
+ * toolset is otherwise omitted (custom tools only, PRD §6, plan §3); the
+ * mode is controlled by the bridge entrypoint based on
+ * `ELMER_DISABLE_MEMORY`.
  *
  * ### Drift caveat for an already-bootstrapped agent (M3 → M5/M9)
  *
@@ -85,19 +104,23 @@ export async function ensureAgent(
     warnOnToolDrift(existing, inputs.tools);
     return existing.id;
   }
+  const customTools = inputs.tools.map((t) => ({
+    type: "custom" as const,
+    name: t.name,
+    description: t.description,
+    input_schema: t.input_schema as {
+      type: "object";
+      [k: string]: unknown;
+    },
+  }));
+  const tools = inputs.enableAgentToolset === true
+    ? [{ type: "agent_toolset_20260401" as const }, ...customTools]
+    : customTools;
   const created = await client.beta.agents.create({
     name: AGENT_NAME,
     model: inputs.model,
     system: inputs.system ?? null,
-    tools: inputs.tools.map((t) => ({
-      type: "custom" as const,
-      name: t.name,
-      description: t.description,
-      input_schema: t.input_schema as {
-        type: "object";
-        [k: string]: unknown;
-      },
-    })),
+    tools,
   });
   process.stderr.write(
     `meshcore-elmer: created agent ${created.id} — persist as ELMER_AGENT_ID\n`,
@@ -162,6 +185,38 @@ function warnOnToolDrift(
 }
 
 /**
+ * Idempotently obtain the memory store id. Same retrieve-or-create
+ * semantics as {@link ensureAgent}: if `memoryStoreId` is set, retrieve
+ * (so a stale id surfaces at boot rather than at first read); otherwise
+ * create a fresh store and log the new id to stderr — operators persist
+ * it back into `ELMER_MEMORY_STORE_ID` (or let the state file capture it).
+ *
+ * The store is workspace-scoped: it survives session re-mints, so the
+ * agent's accumulated knowledge persists across `bun run dev:fresh`
+ * (PRD §10 — "the agent's memory of the network"). Memory is attached
+ * to a session at creation only (cannot be added/removed mid-session).
+ */
+export async function ensureMemoryStore(
+  client: Anthropic,
+  config: Pick<ElmerConfig, "memoryStoreId">,
+): Promise<string> {
+  if (config.memoryStoreId !== undefined) {
+    const existing = await client.beta.memoryStores.retrieve(
+      config.memoryStoreId,
+    );
+    return existing.id;
+  }
+  const created = await client.beta.memoryStores.create({
+    name: MEMORY_STORE_NAME,
+    description: MEMORY_STORE_DESCRIPTION,
+  });
+  process.stderr.write(
+    `meshcore-elmer: created memory store ${created.id} — persist as ELMER_MEMORY_STORE_ID\n`,
+  );
+  return created.id;
+}
+
+/**
  * Idempotently obtain the environment id. Same retrieve-or-create semantics
  * as {@link ensureAgent}. The environment is a cloud container required by
  * Managed Agents — for elmer it is largely unused, but every session needs
@@ -199,6 +254,22 @@ export interface EnsureSessionInputs {
   environmentId: string;
   /** Optional pre-bootstrapped session id — retrieve-only when set (PRD §10). */
   sessionId?: string;
+  /**
+   * Optional memory store id to attach as a `read_write` resource at
+   * session-creation time. Ignored on reattach (resources can only be
+   * attached at create-time, per Anthropic memory docs); the existing
+   * session keeps whatever mounts it has. Pair with `memoryInstructions`
+   * to surface tighter guidance in the auto-injected memory section of
+   * the system prompt.
+   */
+  memoryStoreId?: string;
+  /**
+   * Per-session guidance shown to the agent alongside the memory store's
+   * `name`/`description` (≤4096 chars, Anthropic-imposed). Used to anchor
+   * the protocol (filename scheme, tag taxonomy) without bloating the
+   * cached prompt prefix.
+   */
+  memoryInstructions?: string;
 }
 
 /**
@@ -216,9 +287,23 @@ export async function ensureSession(
     const existing = await client.beta.sessions.retrieve(inputs.sessionId);
     return existing.id;
   }
+  const resources: NonNullable<
+    Parameters<typeof client.beta.sessions.create>[0]["resources"]
+  > = [];
+  if (inputs.memoryStoreId !== undefined) {
+    resources.push({
+      type: "memory_store" as const,
+      memory_store_id: inputs.memoryStoreId,
+      access: "read_write" as const,
+      ...(inputs.memoryInstructions !== undefined
+        ? { instructions: inputs.memoryInstructions }
+        : {}),
+    });
+  }
   const created = await client.beta.sessions.create({
     agent: inputs.agentId,
     environment_id: inputs.environmentId,
+    ...(resources.length > 0 ? { resources } : {}),
   });
   process.stderr.write(
     `meshcore-elmer: created session ${created.id} — persist as ELMER_SESSION_ID\n`,
@@ -231,6 +316,7 @@ export interface OrphanCleanupCounts {
   agents: number;
   environments: number;
   sessions: number;
+  memoryStores: number;
 }
 
 /**
@@ -266,10 +352,20 @@ export interface OrphanCleanupCounts {
  */
 export async function cleanupOrphans(
   client: Anthropic,
-  keep: { agentId: string; environmentId: string; sessionId: string },
+  keep: {
+    agentId: string;
+    environmentId: string;
+    sessionId: string;
+    memoryStoreId?: string;
+  },
   onError?: (err: unknown) => void,
 ): Promise<OrphanCleanupCounts> {
-  const counts: OrphanCleanupCounts = { agents: 0, environments: 0, sessions: 0 };
+  const counts: OrphanCleanupCounts = {
+    agents: 0,
+    environments: 0,
+    sessions: 0,
+    memoryStores: 0,
+  };
 
   // Step 1: collect every live elmer agent id (by name).
   const elmerAgentIds = new Set<string>();
@@ -330,6 +426,30 @@ export async function cleanupOrphans(
     }
   } catch (err) {
     if (onError !== undefined) onError(err);
+  }
+
+  // Step 5: archive every elmer memory store that isn't the keeper.
+  // Memory stores are workspace-scoped and persistent (PRD §10 — "the
+  // agent's memory of the network"), so when an operator does
+  // `bun run dev:fresh` they want orphaned stores cleared too. When the
+  // current run has no memory store (memory disabled), we keep all
+  // existing elmer stores — they may belong to other runs.
+  if (keep.memoryStoreId !== undefined) {
+    try {
+      for await (const s of client.beta.memoryStores.list({})) {
+        if (s.name !== MEMORY_STORE_NAME) continue;
+        if (s.archived_at !== null) continue;
+        if (s.id === keep.memoryStoreId) continue;
+        try {
+          await client.beta.memoryStores.archive(s.id);
+          counts.memoryStores += 1;
+        } catch (err) {
+          if (onError !== undefined) onError(err);
+        }
+      }
+    } catch (err) {
+      if (onError !== undefined) onError(err);
+    }
   }
 
   return counts;

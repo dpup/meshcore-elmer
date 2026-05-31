@@ -41,6 +41,14 @@ export interface BridgeState {
   environmentId?: string;
   /** The long-lived session id (PRD §10 — reattach preserves the agent's memory). */
   sessionId?: string;
+  /**
+   * The Managed Agents memory store id (`memstore_…`). Attached as a
+   * `read_write` resource at session creation; persists across bridge
+   * restarts to keep "the agent's memory of the network" (PRD §10) on the
+   * same store every run. Absent ⇒ first-run mint, or memory is disabled
+   * (`ELMER_DISABLE_MEMORY=true`).
+   */
+  memoryStoreId?: string;
 }
 
 /** Default state-file path, relative to the bridge's working directory. */
@@ -66,8 +74,8 @@ export function readState(path: string): BridgeState {
   if (!isBridgeState(parsed)) {
     throw new Error(
       `state file ${path} has an unexpected shape — expected ` +
-        `{ agentId?, environmentId?, sessionId? } with string values; ` +
-        `delete the file to reset.`,
+        `{ agentId?, environmentId?, sessionId?, memoryStoreId? } with ` +
+        `string values; delete the file to reset.`,
     );
   }
   return parsed;
@@ -94,7 +102,12 @@ export function isComplete(state: BridgeState): boolean {
 function isBridgeState(v: unknown): v is BridgeState {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
   const obj = v as Record<string, unknown>;
-  for (const key of ["agentId", "environmentId", "sessionId"] as const) {
+  for (const key of [
+    "agentId",
+    "environmentId",
+    "sessionId",
+    "memoryStoreId",
+  ] as const) {
     const val = obj[key];
     if (val !== undefined && typeof val !== "string") return false;
   }

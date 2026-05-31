@@ -78,6 +78,37 @@ export const DEFAULT_USER_MESSAGE =
   "check; report anomalies; take corrective action only via approved tools.";
 
 /**
+ * Narrow stale-watch sweep clause appended to the autonomous user message
+ * when memory is enabled. Deliberately scoped to ONLY active watch
+ * episodes older than 14 days — broad consolidation is left to the
+ * agent's per-turn discipline because it benefits from richer context
+ * than a periodic sweep has access to.
+ *
+ * Concatenated as a separate sentence so the core sentence stays
+ * prompt-cache-stable across builds with/without memory.
+ */
+export const STALE_WATCH_SWEEP_CLAUSE =
+  " Also: glance at any episodes tagged `watch` with `status: active` " +
+  "older than 14 days — for each, decide whether to close it as " +
+  "superseded (and edit the file in place to flip status) or DM the " +
+  "originating operator briefly to ask if it's still wanted.";
+
+/**
+ * Build the autonomous user message. When `memoryEnabled` is true the
+ * stale-watch sweep clause is appended; otherwise the base periodic-check
+ * sentence is returned verbatim. Exported as a builder so a deployment
+ * that wraps the supervisor can compose without losing prompt-cache
+ * stability of either side.
+ */
+export function buildAutonomousUserMessage(opts: {
+  memoryEnabled: boolean;
+}): string {
+  return opts.memoryEnabled
+    ? DEFAULT_USER_MESSAGE + STALE_WATCH_SWEEP_CLAUSE
+    : DEFAULT_USER_MESSAGE;
+}
+
+/**
  * Default {@link SupervisorInputs.userMessageFactory} — returns
  * {@link DEFAULT_USER_MESSAGE} verbatim per tick. Pulled to a top-level
  * function so it is stable-by-reference (a no-op `() => CONST`).
