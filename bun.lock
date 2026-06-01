@@ -6,7 +6,7 @@
       "name": "meshcore-elmer",
       "dependencies": {
         "@anthropic-ai/sdk": "^0.100.1",
-        "@dpup/meshcore-mcp": "^0.1.5",
+        "@dpup/meshcore-mcp": "^0.1.6",
         "@modelcontextprotocol/sdk": "^1.29.0",
         "zod": "^3.25.0",
       },
@@ -28,7 +28,7 @@
 
     "@babel/runtime": ["@babel/runtime@7.29.7", "", {}, "sha512-Nq8OhGWiZIZGV6hLHoyAKLLcJihP/xFeBMGJoUrxTX2psI8dCifzLhZISFb+VWS3wFMRDmCGw5R+dOySCqPLhw=="],
 
-    "@dpup/meshcore-mcp": ["@dpup/meshcore-mcp@0.1.5", "", { "dependencies": { "@dpup/meshcore-ts": "^0.1.1", "@modelcontextprotocol/sdk": "^1.29.0", "zod": "^3.25.0" }, "bin": { "meshcore-mcp": "dist/cli.js" } }, "sha512-LJdwDDNaqN8dCLTIp3mxFtwIMcY9uwu10kasFlrJIRPZ8nYOU9XMF4OELgfI3U54sNM0L7XglaHFmNBE68V2Dw=="],
+    "@dpup/meshcore-mcp": ["@dpup/meshcore-mcp@0.1.6", "", { "dependencies": { "@dpup/meshcore-ts": "^0.1.1", "@modelcontextprotocol/sdk": "^1.29.0", "zod": "^3.25.0" }, "bin": { "meshcore-mcp": "dist/cli.js" } }, "sha512-rF/M2qbMPoR1+lruAh4IH5MmvqCn6shHLIVrfbM5A9TD3bb0lnFXU2NNaEwrooT4Ix+7Uf81ffAXw/YQ3Pvi7Q=="],
 
     "@dpup/meshcore-sim": ["@dpup/meshcore-sim@0.2.0", "", { "peerDependencies": { "@dpup/meshcore-ts": "^0.1.1", "@liamcottle/meshcore.js": "^1.13.0" } }, "sha512-aelVnqnup0LjXXUoX44FKmC6LBzmFeemJKYLxp6gdgvaz7A5PfKwROBhHOSIRiNEkrVZC2vz3zy7ewl+42jGLQ=="],
 
