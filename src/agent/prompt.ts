@@ -417,10 +417,14 @@ specific one-line reason:
   \`send_mesh_message\` FIRST to actually transmit, then report \`reply\`.
   **Your free-form text output is invisible to operators** — only the
   \`text\` argument you pass to \`send_mesh_message\` reaches the mesh.
-  Reporting \`reply\` without a successful \`send_mesh_message\` in the same
-  turn means the operator got nothing; the bridge logs this loudly as a
-  bug. If a send is blocked (refractory, transport error) or you decide
-  not to transmit, choose \`ignore\` or \`hold\` instead.
+  The bridge **enforces** this: \`report_outcome\` with
+  \`decision: "reply"\` returns an error when no successful
+  \`send_mesh_message\` ran in the current turn. If you see that error,
+  correct by (a) calling \`send_mesh_message\` to actually transmit
+  then re-calling \`report_outcome\`, or (b) reporting \`ignore\` /
+  \`hold\` instead. If the send was blocked (refractory, transport
+  error) or you decided not to transmit, pick \`ignore\` or \`hold\` —
+  do not retry a failed send blindly.
 - \`ignore\` — no response is warranted; the matter is closed. Report \`ignore\` and
   nothing else.
 - \`hold\` — the situation is incomplete (a partial message, a question still being

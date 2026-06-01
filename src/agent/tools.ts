@@ -108,6 +108,25 @@ export interface CreateToolsInputs {
    * `config.messageMaxChars` from {@link ElmerConfig}.
    */
   messageMaxChars?: number;
+  /**
+   * Returns `true` iff a non-error, non-refractory-blocked
+   * `send_mesh_message` has succeeded in the current turn. Used by
+   * `report_outcome` to **enforce the reply→send invariant**: an agent
+   * cannot report `decision: "reply"` without having actually
+   * transmitted, because the agent's free-form text output never
+   * reaches operators (only `send_mesh_message` does). Without this
+   * gate the agent can silently regress to chatbot semantics — emit a
+   * helpful-looking assistant message, report `reply`, the operator
+   * gets nothing.
+   *
+   * The bridge maintains the underlying flag in `src/index.ts` via the
+   * coalescer's `onToolResult` hook; this callback exposes a read to
+   * the tool handler without coupling them. Optional so tests omit it;
+   * absent ⇒ the invariant is not enforced (legacy behavior, kept for
+   * unit tests of the M3 facade that don't construct a full
+   * coalescer + bridge wire-up).
+   */
+  turnHadSuccessfulSend?: () => boolean;
 }
 
 /** The shape {@link createTools} returns — the registry + dispatcher pair. */
@@ -177,7 +196,11 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
         case TOOL_NAMES.FORGET_NODE_PASSWORD:
           return await handleForgetNodePassword(inputs.mcp, input);
         case TOOL_NAMES.REPORT_OUTCOME:
-          return await handleReportOutcome(inputs.recordOutcome, input);
+          return await handleReportOutcome(
+            inputs.recordOutcome,
+            input,
+            inputs.turnHadSuccessfulSend,
+          );
         default:
           return errorResult(
             `unknown tool "${name}" — not part of the elmer facade`,
@@ -710,13 +733,46 @@ async function handleForgetNodePassword(
  * Never touches `meshcore-mcp`. Passes the decoded {@link TurnOutcome} to the
  * injected recorder and also surfaces it on {@link ToolResult.outcome} so the
  * {@link ManagedAgentSession} adapter can capture it through either path.
+ *
+ * **Enforces the reply→send invariant.** When `turnHadSuccessfulSend` is
+ * supplied and the agent reports `decision: "reply"` without a
+ * successful `send_mesh_message` having run in the same turn, the
+ * handler returns an error-shaped `ToolResult` and does **not**
+ * record the outcome. The agent sees the error, can correct within
+ * the same turn (call `send_mesh_message`, then re-call
+ * `report_outcome`), and the operator stops getting silent failures
+ * caused by the agent treating its free-form assistant text as the
+ * reply (chatbot-semantics regression).
+ *
+ * The guard is structural rather than prompt-only: the system prompt
+ * already spells the rule out, but observed regressions confirmed the
+ * passive warning wasn't enough. Now the rule is enforced at the
+ * tool boundary — the agent literally cannot terminate the turn with
+ * a fake reply.
  */
 async function handleReportOutcome(
   recordOutcome: CreateToolsInputs["recordOutcome"],
   input: unknown,
+  turnHadSuccessfulSend: CreateToolsInputs["turnHadSuccessfulSend"],
 ): Promise<ToolResult> {
   const parsed = parseReportOutcomeInput(input);
   if (parsed.error !== undefined) return errorResult(parsed.error);
+  if (
+    parsed.decision === "reply" &&
+    turnHadSuccessfulSend !== undefined &&
+    !turnHadSuccessfulSend()
+  ) {
+    return errorResult(
+      "cannot report decision='reply' — no successful " +
+        "send_mesh_message in this turn. Your free-form text output " +
+        "does NOT reach the mesh; only send_mesh_message does. Either " +
+        "(a) call send_mesh_message now to actually transmit, then " +
+        "re-call report_outcome with decision='reply', OR " +
+        "(b) if the send was blocked (refractory, transport error) or " +
+        "you decided not to transmit, use decision='ignore' or 'hold' " +
+        "instead.",
+    );
+  }
   const outcome: TurnOutcome = {
     decision: parsed.decision,
     reason: parsed.reason,

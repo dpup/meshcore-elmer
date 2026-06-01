@@ -283,4 +283,133 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       { decision: "ignore", reason: "silence is golden" },
     ]);
   });
+
+  describe("reply→send invariant gate", () => {
+    it("rejects decision='reply' when turnHadSuccessfulSend returns false; outcome is not recorded", async () => {
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+        turnHadSuccessfulSend: () => false,
+      });
+
+      const result = await executor(
+        "report_outcome",
+        {
+          decision: "reply",
+          reason: "answered the operator",
+        },
+        channelCtx,
+      );
+      // Error-shaped result back to the agent.
+      expect(result.content).toMatch(/^error:/);
+      expect(result.content).toContain("no successful send_mesh_message");
+      expect(result.content).toContain("send_mesh_message");
+      // Actionable guidance for both correction paths.
+      expect(result.content).toContain("send_mesh_message now");
+      expect(result.content).toMatch(/ignore|hold/);
+      // Outcome MUST NOT be surfaced on either capture path (return value
+      // OR `recordOutcome` callback), otherwise the audit log would show
+      // a `reply` the agent didn't actually transmit.
+      expect(result.outcome).toBeUndefined();
+      expect(recorded).toEqual([]);
+    });
+
+    it("allows decision='reply' when turnHadSuccessfulSend returns true", async () => {
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+        turnHadSuccessfulSend: () => true,
+      });
+
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "operator question answered" },
+        channelCtx,
+      );
+      expect(result.content).toBe("ok");
+      expect(result.outcome).toEqual({
+        decision: "reply",
+        reason: "operator question answered",
+      });
+      expect(recorded).toEqual([
+        { decision: "reply", reason: "operator question answered" },
+      ]);
+    });
+
+    it("allows decision='ignore' regardless of turnHadSuccessfulSend (no send required)", async () => {
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+        turnHadSuccessfulSend: () => false,
+      });
+
+      const result = await executor(
+        "report_outcome",
+        { decision: "ignore", reason: "nothing to say" },
+        channelCtx,
+      );
+      expect(result.content).toBe("ok");
+      expect(recorded).toEqual([
+        { decision: "ignore", reason: "nothing to say" },
+      ]);
+    });
+
+    it("allows decision='hold' regardless of turnHadSuccessfulSend", async () => {
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+        turnHadSuccessfulSend: () => false,
+      });
+
+      const result = await executor(
+        "report_outcome",
+        { decision: "hold", reason: "waiting for more context" },
+        channelCtx,
+      );
+      expect(result.content).toBe("ok");
+      expect(recorded).toEqual([
+        { decision: "hold", reason: "waiting for more context" },
+      ]);
+    });
+
+    it("when turnHadSuccessfulSend is undefined (legacy / M3 unit tests), reply is allowed without the gate", async () => {
+      // The gate is disabled when no callback is supplied so the existing
+      // M3 facade tests (which don't construct a coalescer + bridge wire-
+      // up) don't have to thread the flag through every fixture.
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+      });
+
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "legacy path" },
+        channelCtx,
+      );
+      expect(result.content).toBe("ok");
+      expect(recorded).toEqual([
+        { decision: "reply", reason: "legacy path" },
+      ]);
+    });
+  });
 });

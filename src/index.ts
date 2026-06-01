@@ -716,6 +716,13 @@ export async function main(): Promise<BootHandles> {
     eventLog,
     recordOutcome: loggedRecordOutcome,
     messageMaxChars: config.messageMaxChars,
+    // Structural enforcement of the reply→send invariant: the agent
+    // cannot terminate a turn with `decision: "reply"` unless a
+    // non-error, non-refractory-blocked send_mesh_message succeeded.
+    // The flag itself is maintained below in onToolResult; the closure
+    // here lets `handleReportOutcome` read it without coupling the
+    // M3 facade module to the bridge's runtime state.
+    turnHadSuccessfulSend: () => turnHadSuccessfulSend,
   });
 
   // M8: read the home node's advertised name once at startup — the
