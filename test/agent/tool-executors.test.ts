@@ -24,6 +24,7 @@ import type { Clock, TimerHandle, TrafficEvent } from "@dpup/meshcore-mcp";
 import { createTools } from "../../src/agent/tools.js";
 import { EventLog } from "../../src/meshcore/eventlog.js";
 import type { MeshcoreMcpClient } from "../../src/meshcore/mcp-client.js";
+import type { NodeHealth } from "@dpup/meshcore-mcp";
 import type { TurnContext, TurnOutcome } from "../../src/agent/session.js";
 
 /** A minimal hand-advanced {@link Clock} — only `now()` is read here. */
@@ -49,6 +50,24 @@ const channelCtx: TurnContext = {
   channelIdx: 2,
   decryptVerified: true,
 };
+
+/**
+ * Build a stub {@link MeshcoreMcpClient} that returns the supplied
+ * {@link NodeHealth} from `getNodeHealth()`. Everything else traps so
+ * an unintended call surfaces loudly.
+ */
+function mcpWithHealth(health: NodeHealth): MeshcoreMcpClient {
+  const trap = (): never => {
+    throw new Error("unexpected mcp call in this test");
+  };
+  return {
+    getNodeHealth: async () => health,
+    surveyMesh: trap,
+    sendMessage: trap,
+    admin: trap,
+    getRecentTraffic: trap,
+  } as unknown as MeshcoreMcpClient;
+}
 
 /** A {@link MeshcoreMcpClient} stand-in that throws if a device method is reached. */
 function unreachableMcp(): MeshcoreMcpClient {
@@ -282,6 +301,135 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
     expect(recorded).toEqual([
       { decision: "ignore", reason: "silence is golden" },
     ]);
+  });
+
+  describe("get_node_status surfacing of meshcore-mcp 0.1.6+ home fields", () => {
+    // The 0.1.6 read-tier "what hardware am I on?" answer lives on
+    // `NodeHealth`, not on the admin command surface. These tests pin
+    // that the summarizer emits the new fields so the agent doesn't
+    // need to make admin calls (which are remote-only) to learn home
+    // identity / config.
+
+    function baseHomeHealth(over: Partial<NodeHealth> = {}): NodeHealth {
+      return {
+        kind: "home",
+        node: "rocky-ridge",
+        reachable: true,
+        role: 1 as unknown as NodeHealth["role"],
+        ...over,
+      };
+    }
+
+    it("emits firmware (model + build + protocol) when present", async () => {
+      const { executor } = createTools({
+        mcp: mcpWithHealth(
+          baseHomeHealth({
+            firmware: {
+              protocolVersion: 1,
+              buildDate: "19 Feb 2025",
+              manufacturerModel: "Heltec V3",
+            },
+          }),
+        ),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      const r = await executor("get_node_status", {}, channelCtx);
+      expect(r.content).toContain('firmware="Heltec V3"');
+      expect(r.content).toContain('build="19 Feb 2025"');
+      expect(r.content).toContain("proto=1");
+    });
+
+    it("emits radio including cr + maxTxPower (new fields surfaced)", async () => {
+      const { executor } = createTools({
+        mcp: mcpWithHealth(
+          baseHomeHealth({
+            radio: {
+              freqMhz: 915,
+              bwKhz: 250,
+              sf: 11,
+              cr: 5,
+              txPower: 14,
+              maxTxPower: 22,
+            },
+          }),
+        ),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      const r = await executor("get_node_status", {}, channelCtx);
+      expect(r.content).toContain("radio=915MHz/BW250kHz/SF11/CR4_5/14dBm(max=22)");
+    });
+
+    it("emits location (2-decimal lat/lon) when present", async () => {
+      const { executor } = createTools({
+        mcp: mcpWithHealth(
+          baseHomeHealth({ location: { lat: 37.5031, lon: -122.2563 } }),
+        ),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      const r = await executor("get_node_status", {}, channelCtx);
+      expect(r.content).toContain("location=37.50,-122.26");
+    });
+
+    it("emits auto_add_contacts and device_time_ms when present", async () => {
+      const { executor } = createTools({
+        mcp: mcpWithHealth(
+          baseHomeHealth({
+            autoAddContacts: true,
+            deviceTimeMs: 1_780_000_000_000,
+          }),
+        ),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      const r = await executor("get_node_status", {}, channelCtx);
+      expect(r.content).toContain("auto_add_contacts=true");
+      expect(r.content).toContain("device_time_ms=1780000000000");
+    });
+
+    it("emits stats=[...] with only the fields that are present", async () => {
+      const { executor } = createTools({
+        mcp: mcpWithHealth(
+          baseHomeHealth({
+            stats: {
+              packetsReceived: 1234,
+              packetsSent: 567,
+              noiseFloor: -110,
+              lastRssi: -85,
+              lastSnr: 7,
+            },
+          }),
+        ),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      const r = await executor("get_node_status", {}, channelCtx);
+      expect(r.content).toContain(
+        "stats=[rx=1234,tx=567,noise=-110,last_rssi=-85,last_snr=7]",
+      );
+    });
+
+    it("omits each optional block entirely when absent (the bare minimum still works)", async () => {
+      // No firmware, no location, no autoAddContacts, no stats, no
+      // deviceTimeMs — should produce a compact summary with only the
+      // load-bearing fields.
+      const { executor } = createTools({
+        mcp: mcpWithHealth(baseHomeHealth()),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      const r = await executor("get_node_status", {}, channelCtx);
+      expect(r.content).toContain("kind=home");
+      expect(r.content).toContain("node=rocky-ridge");
+      expect(r.content).toContain("reachable=true");
+      expect(r.content).not.toContain("firmware=");
+      expect(r.content).not.toContain("location=");
+      expect(r.content).not.toContain("auto_add_contacts=");
+      expect(r.content).not.toContain("device_time_ms=");
+      expect(r.content).not.toContain("stats=");
+    });
   });
 
   describe("reply→send invariant gate", () => {

@@ -227,8 +227,15 @@ const GET_NODE_STATUS_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.GET_NODE_STATUS,
   description:
-    "Health snapshot of the home node (name, role, radio config, battery, " +
-    "uptime, last-heard). Read-only, no airtime.",
+    "Health snapshot of the home node: name, role, **firmware** " +
+    "(hardware model + build date), full **radio** config (freq, BW, " +
+    "SF, CR, txPower + max), battery (mV), uptime, tx queue, device " +
+    "clock, advertised location (if set), auto-add-contacts setting, " +
+    "and packet/radio counters. Read-only, no airtime. Use to answer " +
+    '"what hardware am I on?", "what\'s my SF?", "where am I?", and ' +
+    'similar — these used to require admin commands (`ver`, `board`, ' +
+    '`get-config`, `clock`) that aren\'t supported on the home node; ' +
+    "this read is the home equivalent.",
   input_schema: {
     type: "object",
     properties: {},
@@ -1165,14 +1172,62 @@ function summarizeNodeHealth(h: NodeHealth): string {
   parts.push(`node=${h.node}`);
   if (h.role !== undefined) parts.push(`role=${h.role}`);
   parts.push(`reachable=${h.reachable}`);
+  // Firmware / hardware identity — home-only in meshcore-mcp 0.1.6+
+  // (the structured equivalent of repeater `ver` + `board` CLI verbs,
+  // which don't exist on companion firmware). Lets the agent answer
+  // "what hardware is the home node running on?" without an admin call.
+  if (h.firmware !== undefined) {
+    parts.push(
+      `firmware=${JSON.stringify(h.firmware.manufacturerModel)} ` +
+        `build=${JSON.stringify(h.firmware.buildDate)} ` +
+        `proto=${h.firmware.protocolVersion}`,
+    );
+  }
   if (h.battery !== undefined) parts.push(`battery_mV=${h.battery.milliVolts}`);
   if (h.radio !== undefined) {
     parts.push(
-      `radio=${h.radio.freqMhz}MHz/SF${h.radio.sf}/BW${h.radio.bwKhz}kHz/${h.radio.txPower}dBm`,
+      `radio=${h.radio.freqMhz}MHz/BW${h.radio.bwKhz}kHz/SF${h.radio.sf}/CR4_${h.radio.cr}/${h.radio.txPower}dBm(max=${h.radio.maxTxPower})`,
     );
   }
   if (h.uptimeSecs !== undefined) parts.push(`uptime_s=${h.uptimeSecs}`);
   if (h.txQueueLen !== undefined) parts.push(`tx_queue=${h.txQueueLen}`);
+  // deviceTimeMs is home-only — surfaces the equivalent of the repeater
+  // `clock` CLI verb on the home node.
+  if (h.deviceTimeMs !== undefined) parts.push(`device_time_ms=${h.deviceTimeMs}`);
+  // Advertised location — home-only; present when the operator pinned
+  // one via `set-location` / `set_node_location`. Two decimals is the
+  // standard MeshCore precision (~1 km), fine for "where is this node?".
+  if (h.location !== undefined) {
+    parts.push(
+      `location=${h.location.lat.toFixed(2)},${h.location.lon.toFixed(2)}`,
+    );
+  }
+  // autoAddContacts is home-only — the setting toggled by
+  // `set_auto_add_contacts` upstream. Surfacing it here lets the agent
+  // read current state before recommending a change.
+  if (h.autoAddContacts !== undefined) {
+    parts.push(`auto_add_contacts=${h.autoAddContacts}`);
+  }
+  // Packet / radio counters — present on both home and remote when
+  // reported. Only emit the fields the source carried so an agent can
+  // tell "the field genuinely isn't available" from "we didn't ask for it".
+  if (h.stats !== undefined) {
+    const s = h.stats;
+    const statParts: string[] = [];
+    if (s.packetsReceived !== undefined) statParts.push(`rx=${s.packetsReceived}`);
+    if (s.packetsSent !== undefined) statParts.push(`tx=${s.packetsSent}`);
+    if (s.recvFlood !== undefined) statParts.push(`rx_flood=${s.recvFlood}`);
+    if (s.recvDirect !== undefined) statParts.push(`rx_direct=${s.recvDirect}`);
+    if (s.sentFlood !== undefined) statParts.push(`tx_flood=${s.sentFlood}`);
+    if (s.sentDirect !== undefined) statParts.push(`tx_direct=${s.sentDirect}`);
+    if (s.noiseFloor !== undefined) statParts.push(`noise=${s.noiseFloor}`);
+    if (s.lastRssi !== undefined) statParts.push(`last_rssi=${s.lastRssi}`);
+    if (s.lastSnr !== undefined) statParts.push(`last_snr=${s.lastSnr}`);
+    if (s.totalAirTimeSecs !== undefined)
+      statParts.push(`air_s=${s.totalAirTimeSecs}`);
+    if (s.errEvents !== undefined) statParts.push(`err=${s.errEvents}`);
+    if (statParts.length > 0) parts.push(`stats=[${statParts.join(",")}]`);
+  }
   if (h.lastHeardMs !== undefined) parts.push(`last_heard_ms=${h.lastHeardMs}`);
   if (h.degraded !== undefined && h.degraded.length > 0) {
     parts.push(`degraded=[${h.degraded.join(",")}]`);
