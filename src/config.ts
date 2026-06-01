@@ -257,6 +257,24 @@ export interface ElmerConfig {
   messageMaxChars: number;
 
   /**
+   * Log output format. `"text"` (default) is the human-scannable form
+   * — one ISO-timestamped line per record, `meshcore-elmer:` /
+   * `meshcore-elmer-audit:` source prefix, free-form message body.
+   * Suitable for `tail -f` during development. `"json"` is the
+   * one-record-per-line structured form for production deployments
+   * that feed stderr into a log aggregator; each record is a JSON
+   * object with stable `ts` / `source` / `level` / `event` fields.
+   *
+   * Configured via `ELMER_LOG_FORMAT` (`text` or `json`); malformed
+   * values fail config load with an actionable error. The same flag
+   * controls both runtime chatter and the audit log envelope —
+   * audit records remain identifiable via the
+   * `source: "meshcore-elmer-audit"` field in JSON mode and the
+   * legacy `meshcore-elmer-audit:` prefix in text mode.
+   */
+  logFormat: "text" | "json";
+
+  /**
    * Operator pubkey allowlist — the DM path to operator authority (PRD §8.4
    * extended, `docs/plans/2026-05-31-trusted-operators.md`). Each entry is
    * a hex public key (or prefix) of an authorized operator's companion
@@ -588,6 +606,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ElmerConfig {
     messageMaxChars: parseMessageMaxChars(
       readVar(env, "ELMER_MESSAGE_MAX_CHARS"),
     ),
+    logFormat: parseLogFormat(readVar(env, "ELMER_LOG_FORMAT")),
     prefilterChannels: parsePrefilterChannels(
       readVar(env, "ELMER_PREFILTER_CHANNELS"),
     ),
@@ -678,6 +697,22 @@ function parsePrefilterChannels(raw: string | undefined): readonly string[] {
     out.push(entry.trim());
   }
   return out;
+}
+
+/**
+ * Parse `ELMER_LOG_FORMAT` — `"text"` (default) or `"json"`. Anything
+ * else fails with an actionable message rather than quietly falling
+ * back, so an operator who typoed `"jsonl"` notices immediately.
+ */
+function parseLogFormat(raw: string | undefined): "text" | "json" {
+  if (raw === undefined) return "text";
+  const v = raw.trim().toLowerCase();
+  if (v === "text" || v === "json") return v;
+  throw new ConfigError(
+    `ELMER_LOG_FORMAT must be "text" or "json" — got "${raw}". ` +
+      `"text" is human-scannable (default); "json" emits one ` +
+      `structured record per line for ingestion into a log aggregator.`,
+  );
 }
 
 /**

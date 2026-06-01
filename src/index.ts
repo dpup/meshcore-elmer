@@ -54,6 +54,8 @@ import type { ToolResult, TurnOutcome } from "./agent/session.js";
 import { buildSystemPrompt } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
 import { buildAdminCatalogue } from "./agent/admin-catalogue.js";
+import { createLogger } from "./logger.js";
+import type { Logger, LogFields } from "./logger.js";
 import { createAudit } from "./admin/audit.js";
 import type { AdminAudit, AdminAuditRecord } from "./admin/audit.js";
 import { withAdminAuthz } from "./admin/index.js";
@@ -98,10 +100,6 @@ function persistIfChanged(
   return next;
 }
 
-/** Structured log line to **stderr** (stdout is owned by the MCP subprocess). */
-function logInfo(message: string): void {
-  process.stderr.write(`meshcore-elmer: ${message}\n`);
-}
 
 /**
  * Cheap matcher for radio-check phrasings on public channels. Examples:
@@ -209,18 +207,17 @@ const MEMORY_PROTOCOL_BRIEF =
  * by design: an operator scanning the log wants to see "what arrived" at a
  * glance, not a full JSON dump.
  */
-function formatInboundEvent(event: TrafficEvent): string {
-  const where =
-    event.kind === "channel"
-      ? `channel${event.channelIdx !== undefined ? ` #${event.channelIdx}` : ""}`
-      : event.kind === "contact"
-        ? "dm"
-        : event.kind;
-  const parts = [`in ${where}`];
-  if (event.sender !== undefined) parts.push(`from=${event.sender}`);
-  parts.push(`at=${event.at}`);
-  if (event.text !== undefined) parts.push(`text=${JSON.stringify(event.text)}`);
-  return parts.join(" ");
+function inboundEventFields(event: TrafficEvent): LogFields {
+  const fields: LogFields = {
+    kind: event.kind,
+    at: event.at,
+  };
+  if (event.kind === "channel" && event.channelIdx !== undefined) {
+    fields.channel = event.channelIdx;
+  }
+  if (event.sender !== undefined) fields.from = event.sender;
+  if (event.text !== undefined) fields.text = event.text;
+  return fields;
 }
 
 /**
@@ -228,37 +225,49 @@ function formatInboundEvent(event: TrafficEvent): string {
  * `report_outcome` line because the decoded outcome is logged separately
  * via the {@link loggedRecordOutcome} wrap and would otherwise double-print.
  */
-function formatToolResult(
+function toolResultFields(
   name: string,
   input: unknown,
   result: ToolResult,
   refractoryBlocked: boolean,
-): string {
+): LogFields | undefined {
+  // `report_outcome`'s decoded outcome is logged via loggedRecordOutcome.
+  // Suppress the duplicate by returning undefined.
+  if (name === "report_outcome") return undefined;
   if (refractoryBlocked) {
-    return `tool ${name} → BLOCKED (refractory)`;
+    return { name, outcome: "blocked-refractory" };
   }
   const ok = !result.content.startsWith("error:");
-  const tag = ok ? "ok" : "error";
-  // On error, surface the failure detail inline — the agent's view of the
-  // failure is the one operators need to see when triaging "why did the
-  // bot answer like that?". Strip the leading "error: " prefix and cap at
-  // 240 chars so a stack-like message stays scannable.
-  const errSuffix = ok ? "" : `: ${result.content.slice(7).slice(0, 240)}`;
-  // Compact agent-input echo for the most useful tools; everything else gets
-  // a short generic line so the log stays scannable.
-  if (name === "send_mesh_message" && typeof input === "object" && input !== null) {
+  const fields: LogFields = {
+    name,
+    outcome: ok ? "ok" : "error",
+  };
+  // On error, surface the failure detail. Strip the leading "error: "
+  // prefix and cap at 240 chars so a stack-like message stays scannable.
+  if (!ok) {
+    fields.error = result.content.slice(7).slice(0, 240);
+  }
+  // Compact agent-input echo for the most useful tools; everything else
+  // logs name + outcome only.
+  if (
+    name === "send_mesh_message" &&
+    typeof input === "object" &&
+    input !== null
+  ) {
     const i = input as { target?: unknown; text?: unknown };
-    return `tool send_mesh_message target=${JSON.stringify(i.target)} text=${JSON.stringify(i.text)} → ${tag}${errSuffix}`;
+    if (typeof i.target === "string") fields.target = i.target;
+    if (typeof i.text === "string") fields.text = i.text;
   }
-  if (name === "admin_command" && typeof input === "object" && input !== null) {
+  if (
+    name === "admin_command" &&
+    typeof input === "object" &&
+    input !== null
+  ) {
     const i = input as { target_node?: unknown; command?: unknown };
-    return `tool admin_command node=${JSON.stringify(i.target_node)} cmd=${JSON.stringify(i.command)} → ${tag}${errSuffix}`;
+    if (typeof i.target_node === "string") fields.node = i.target_node;
+    if (typeof i.command === "string") fields.cmd = i.command;
   }
-  if (name === "report_outcome") {
-    // Decoded outcome is logged via loggedRecordOutcome — skip the duplicate.
-    return "";
-  }
-  return `tool ${name} → ${tag}${errSuffix}`;
+  return fields;
 }
 
 /**
@@ -268,13 +277,16 @@ function formatToolResult(
  * stderr; the bridge continues with an empty list rather than refusing to
  * start over a tuning hiccup.
  */
-function parsePriorityKeywords(raw: string | undefined): string[] {
+function parsePriorityKeywords(
+  raw: string | undefined,
+  logger: Logger,
+): string[] {
   if (raw === undefined || raw.trim() === "") return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) {
-      process.stderr.write(
-        "meshcore-elmer: ELMER_PRIORITY_KEYWORDS must be a JSON array of strings — ignoring.\n",
+      logger.warn(
+        "ELMER_PRIORITY_KEYWORDS must be a JSON array of strings — ignoring.",
       );
       return [];
     }
@@ -285,8 +297,8 @@ function parsePriorityKeywords(raw: string | undefined): string[] {
     return out;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    process.stderr.write(
-      `meshcore-elmer: ELMER_PRIORITY_KEYWORDS is not valid JSON: ${detail} — ignoring.\n`,
+    logger.warn(
+      `ELMER_PRIORITY_KEYWORDS is not valid JSON: ${detail} — ignoring.`,
     );
     return [];
   }
@@ -361,12 +373,6 @@ function parseBoolean(raw: string | undefined): boolean {
   return v === "true" || v === "1" || v === "yes" || v === "on";
 }
 
-/** Structured error log line to stderr. */
-function logError(message: string, err: unknown): void {
-  const detail =
-    err instanceof Error ? err.stack ?? err.message : String(err);
-  process.stderr.write(`meshcore-elmer: ${message}: ${detail}\n`);
-}
 
 /**
  * Boot announce: one flood advert + one short message on the admin
@@ -395,16 +401,18 @@ async function broadcastBootNotice(args: {
   adminChannelIdx: number | undefined;
   agentId: string;
   toolCount: number;
+  logger: Logger;
 }): Promise<void> {
-  const { mcp, homeNodeName, adminChannelIdx, agentId, toolCount } = args;
+  const { mcp, homeNodeName, adminChannelIdx, agentId, toolCount, logger } =
+    args;
   try {
     await mcp.admin(homeNodeName, "advert", { mode: "flood" });
-    logInfo("boot advert sent (flood) — contact lists refreshing mesh-wide");
+    logger.info("boot advert sent (flood) — contact lists refreshing mesh-wide");
   } catch (err) {
-    logError("boot advert failed (non-fatal)", err);
+    logger.error("boot advert failed (non-fatal)", err);
   }
   if (adminChannelIdx === undefined) {
-    logInfo(
+    logger.info(
       "skipping admin-channel boot notice — admin channel did not resolve",
     );
     return;
@@ -413,9 +421,9 @@ async function broadcastBootNotice(args: {
   const text = `elmer up. agent=${agentTail}, ${toolCount} tools, ${homeNodeName}`;
   try {
     await mcp.sendMessage(`#${adminChannelIdx}`, text);
-    logInfo(`boot notice sent on admin channel #${adminChannelIdx}`);
+    logger.info(`boot notice sent on admin channel #${adminChannelIdx}`);
   } catch (err) {
-    logError(
+    logger.error(
       `failed to send boot notice on admin channel #${adminChannelIdx} (non-fatal)`,
       err,
     );
@@ -450,6 +458,7 @@ async function reconcileAdminChannelSecret(args: {
   onDeviceSecret: string;
   authoritative: boolean;
   audit: AdminAudit;
+  logger: Logger;
 }): Promise<number | undefined> {
   const {
     mcp,
@@ -460,20 +469,20 @@ async function reconcileAdminChannelSecret(args: {
     onDeviceSecret,
     authoritative,
     audit,
+    logger,
   } = args;
   const configFp = channelSecretFingerprint(configuredSecret);
   const deviceFp = channelSecretFingerprint(onDeviceSecret);
-  process.stderr.write(
-    `meshcore-elmer: WARNING — admin channel secret mismatch on slot #${adminChannelIdx} ("${adminChannel}"):\n` +
-      `  configured: secret-${configFp}\n` +
-      `  on device:  secret-${deviceFp}\n` +
-      (authoritative
-        ? `  ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true → overwriting the device slot with the configured secret.\n` +
-          `  Operators using the OLD secret will lose channel access until they update — share the new secret out-of-band first.\n`
-        : `  The radio's existing secret wins by default. To converge:\n` +
-          `    (a) set ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true and restart (the bridge will overwrite the slot), OR\n` +
-          `    (b) clear the slot externally (companion-radio web UI, or a one-shot \`bunx @dpup/meshcore-mcp\` delete_channel) and restart — the auto-create flow then writes the configured secret.\n` +
-          `  Either way, operators using the OLD secret lose access until they update; pre-share the new value first.\n`),
+  const guidance = authoritative
+    ? "ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true → overwriting the device slot with the configured secret. " +
+      "Operators using the OLD secret will lose channel access until they update — share the new secret out-of-band first."
+    : "The radio's existing secret wins by default. To converge: " +
+      "(a) set ELMER_ADMIN_CHANNEL_SECRET_AUTHORITATIVE=true and restart (the bridge will overwrite the slot), OR " +
+      "(b) clear the slot externally (companion-radio web UI, or a one-shot `bunx @dpup/meshcore-mcp` delete_channel) and restart — the auto-create flow then writes the configured secret. " +
+      "Either way, operators using the OLD secret lose access until they update; pre-share the new value first.";
+  logger.warn(
+    `admin channel secret mismatch on slot #${adminChannelIdx} ("${adminChannel}") — ` +
+      `configured=secret-${configFp} on-device=secret-${deviceFp}. ${guidance}`,
   );
   if (!authoritative) {
     return adminChannelIdx;
@@ -484,7 +493,7 @@ async function reconcileAdminChannelSecret(args: {
       secret: configuredSecret,
       index: adminChannelIdx,
     });
-    logInfo(
+    logger.info(
       `admin channel secret overwritten — slot #${result.index} now holds the configured secret`,
     );
     audit.record({
@@ -504,7 +513,7 @@ async function reconcileAdminChannelSecret(args: {
     });
     return result.index;
   } catch (err) {
-    logError(
+    logger.error(
       `failed to overwrite admin channel slot #${adminChannelIdx} with the configured secret — ` +
         `the channel remains on its old key (operators on the old key still have access)`,
       err,
@@ -548,25 +557,28 @@ async function provisionAdminChannelAtBoot(args: {
   secret: string | undefined;
   audit: AdminAudit;
   homeNodeName: string;
+  logger: Logger;
 }): Promise<number | undefined> {
-  const { mcp, name, secret, audit, homeNodeName } = args;
+  const { mcp, name, secret, audit, homeNodeName, logger } = args;
   try {
     const created = await mcp.setChannel({ name, secret });
-    logInfo(
+    logger.info(
       `admin channel "${created.name}" created at channelIdx=${created.index}`,
     );
     // One-off banner line — high-signal, easy to grep, the only place
     // the key ever shows up in the log. Operator copies this into
     // their phone/companion device to actually join the channel.
     if (secret === undefined) {
-      process.stderr.write(
-        `meshcore-elmer-admin-channel-secret: name="${created.name}" channelIdx=${created.index} secret=${created.secret}\n`,
-      );
-      logInfo(
+      logger.event("admin-channel-secret", {
+        name: created.name,
+        channelIdx: created.index,
+        secret: created.secret,
+      });
+      logger.info(
         `*** copy the secret above into your companion device(s) to join "${created.name}" ***`,
       );
     } else {
-      logInfo(
+      logger.info(
         `admin channel secret was supplied via ELMER_ADMIN_CHANNEL_SECRET (not re-logged)`,
       );
     }
@@ -590,7 +602,7 @@ async function provisionAdminChannelAtBoot(args: {
     });
     return created.index;
   } catch (err) {
-    logError(
+    logger.error(
       `failed to auto-create admin channel "${name}" — ` +
         `operator authority will NEVER be granted (fail-closed)`,
       err,
@@ -634,8 +646,9 @@ export interface BootHandles {
 export async function main(): Promise<BootHandles> {
   const config = loadConfig();
   const clock: Clock = new SystemClock();
+  const logger: Logger = createLogger({ format: config.logFormat, clock });
 
-  logInfo("loading config and spawning meshcore-mcp subprocess");
+  logger.info("loading config and spawning meshcore-mcp subprocess");
   const mcp = MeshcoreMcpClient.subprocess(config.mcp);
   await mcp.connect();
 
@@ -668,18 +681,21 @@ export async function main(): Promise<BootHandles> {
   // own answer in one line per turn.
   const loggedRecordOutcome: (outcome: TurnOutcome) => void = (outcome) => {
     if (outcome.decision === "reply" && !turnHadSuccessfulSend) {
-      process.stderr.write(
-        `meshcore-elmer: WARNING — agent reported decision="reply" but did not ` +
-          `successfully call send_mesh_message in this turn. The mesh got NOTHING ` +
-          `— the agent's free-form model output (agent.message) does not transmit. ` +
-          `Reason given: "${outcome.reason}". Likely a prompt-following regression.\n`,
+      logger.warn(
+        `agent reported decision="reply" but did not successfully call ` +
+          `send_mesh_message in this turn. The mesh got NOTHING — the agent's ` +
+          `free-form model output (agent.message) does not transmit. Reason ` +
+          `given: "${outcome.reason}". Likely a prompt-following regression.`,
       );
     }
     // Reset for the next turn. onTurnFired also resets at coalesced-window
     // start; this covers the autonomous-turn path (which does not fire
     // onTurnFired) and is belt-and-braces for the coalesced path.
     turnHadSuccessfulSend = false;
-    logInfo(`turn → ${outcome.decision}: ${outcome.reason}`);
+    logger.event("turn", {
+      outcome: outcome.decision,
+      reason: outcome.reason,
+    });
     recorder.recordOutcome(outcome);
   };
 
@@ -691,7 +707,7 @@ export async function main(): Promise<BootHandles> {
   // command rejection's error in `withAdminAuthz` (so a wrong guess
   // returns the valid set in the error too).
   const adminCatalogue = buildAdminCatalogue();
-  logInfo(
+  logger.info(
     `admin catalogue loaded — ${adminCatalogue.split("\n").length} commands`,
   );
 
@@ -707,7 +723,7 @@ export async function main(): Promise<BootHandles> {
   // explicit `"home"`/by-name entry in `adminPolicy` (PRD §8.6 — "the home
   // node is an implicit, always-present entry"). A separate `surveyMesh()`
   // keeps M5's bridge home-pubkey discovery unchanged.
-  logInfo("reading home node identity for M8 admin gating");
+  logger.info("reading home node identity for M8 admin gating");
   const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
 
   // M8: durable audit sink — one JSON line per record to **stderr** (stdout
@@ -720,7 +736,7 @@ export async function main(): Promise<BootHandles> {
   // channel-slot mutation uniformly, regardless of provenance.
   const audit = createAudit({
     sink: (rec: AdminAuditRecord) => {
-      process.stderr.write(`meshcore-elmer-audit: ${JSON.stringify(rec)}\n`);
+      logger.audit(rec as unknown as Record<string, unknown>);
     },
     clock,
   });
@@ -747,19 +763,20 @@ export async function main(): Promise<BootHandles> {
     for (const slot of channels) {
       const fp = channelSecretFingerprint(slot.secret);
       if (dumpFull) {
-        process.stderr.write(
-          `meshcore-elmer-channel-secret: index=${slot.index} ` +
-            `name=${JSON.stringify(slot.name)} secret=${slot.secret}\n`,
-        );
+        logger.event("channel-secret", {
+          index: slot.index,
+          name: slot.name,
+          secret: slot.secret,
+        });
       }
-      logInfo(
+      logger.info(
         `channel slot index=${slot.index} ` +
           `name=${JSON.stringify(slot.name)} secret-${fp}`,
       );
     }
     adminChannelIdx = resolveAdminChannelIdx(config.adminChannel, channels);
     if (adminChannelIdx === undefined) {
-      logInfo(
+      logger.info(
         `admin channel "${config.adminChannel}" not found in meshcore://channels`,
       );
       // Auto-create when configured. Only applies to a *name* — a `"#<index>"`
@@ -772,15 +789,16 @@ export async function main(): Promise<BootHandles> {
           secret: config.adminChannelSecret,
           audit,
           homeNodeName,
+          logger,
         });
       } else {
-        logInfo(
+        logger.info(
           `operator authority will NEVER be granted (fail-closed). ` +
             `Read-only and autonomous-permitted turns continue.`,
         );
       }
     } else {
-      logInfo(
+      logger.info(
         `admin channel "${config.adminChannel}" resolved to channelIdx=${adminChannelIdx}`,
       );
       // The slot existed — check whether its on-device secret matches the
@@ -802,6 +820,7 @@ export async function main(): Promise<BootHandles> {
           onDeviceSecret: resolvedSlot.secret,
           authoritative: config.adminChannelSecretAuthoritative,
           audit,
+          logger,
         });
       }
     }
@@ -815,20 +834,20 @@ export async function main(): Promise<BootHandles> {
         (c) => c.name.trim().toLowerCase() === wanted,
       );
       if (match === undefined) {
-        logInfo(
-          `WARNING — prefilter channel "${name}" did not resolve to a slot; ` +
+        logger.warn(
+          `prefilter channel "${name}" did not resolve to a slot; ` +
             `the prefilter will not apply on that channel.`,
         );
       } else {
         prefilterIdxs.add(match.index);
-        logInfo(
+        logger.info(
           `prefilter active on channel "${match.name}" (slot #${match.index})`,
         );
       }
     }
     prefilterChannelIdxSet = prefilterIdxs;
   } catch (err) {
-    logError(
+    logger.error(
       "failed to read meshcore://channels — operator authority will NEVER be " +
         "granted (fail-closed). Read-only and autonomous-permitted turns continue.",
       err,
@@ -862,8 +881,8 @@ export async function main(): Promise<BootHandles> {
     homeNodeName,
     confirmer: new LoggingPermissiveConfirmer({
       logger: {
-        info: (message) => process.stderr.write(`meshcore-elmer: ${message}\n`),
-        error: (message, err) => logError(message, err),
+        info: (message) => logger.info(message),
+        error: (message, err) => logger.error(message, err),
       },
     }).confirm,
     previewBuilder: defaultPreviewBuilder(),
@@ -871,7 +890,7 @@ export async function main(): Promise<BootHandles> {
     clock,
     adminCatalogue,
     onError: (err) => {
-      logError("admin authz flow error (fail-closed)", err);
+      logger.error("admin authz flow error (fail-closed)", err);
     },
   });
 
@@ -889,13 +908,13 @@ export async function main(): Promise<BootHandles> {
   // A malformed state file is fatal here on purpose — silently discarding a
   // stale id risks orphaning a paid-for cloud resource on the next mint
   // (see `readState`'s docstring); `rm <stateFile>` is the explicit reset.
-  logInfo(`reading bridge state file (${config.stateFile})`);
+  logger.info(`reading bridge state file (${config.stateFile})`);
   let state: BridgeState = readState(config.stateFile);
   // Snapshot the pre-bootstrap state so we can tell post-mint whether
   // anything was newly created (and trigger orphan cleanup accordingly).
   const startState: BridgeState = { ...state };
 
-  logInfo("bootstrapping Managed Agents agent + environment + session");
+  logger.info("bootstrapping Managed Agents agent + environment + session");
   const anthropic = new Anthropic({ apiKey: config.anthropicApiKey });
 
   const agentId = await ensureAgent(anthropic, {
@@ -903,6 +922,7 @@ export async function main(): Promise<BootHandles> {
     agentId: config.agentId ?? state.agentId,
     tools,
     enableAgentToolset: !config.disableMemory,
+    logger,
     system: buildSystemPrompt({
       messageMaxChars: config.messageMaxChars,
       homeNodeName,
@@ -918,6 +938,7 @@ export async function main(): Promise<BootHandles> {
 
   const environmentId = await ensureEnvironment(anthropic, {
     environmentId: config.environmentId ?? state.environmentId,
+    logger,
   });
   state = persistIfChanged(config.stateFile, state, { ...state, environmentId });
 
@@ -932,6 +953,7 @@ export async function main(): Promise<BootHandles> {
     try {
       memoryStoreId = await ensureMemoryStore(anthropic, {
         memoryStoreId: requestedMemoryStoreId,
+        logger,
       });
     } catch (err) {
       // A persisted memoryStoreId can become stale if the store was
@@ -939,7 +961,7 @@ export async function main(): Promise<BootHandles> {
       // crashes boot. Fall back to minting a fresh store rather than
       // bricking the bridge. Operator should clear the stale id at
       // their convenience (the warning tells them how).
-      logError(
+      logger.error(
         `memory store retrieve failed for id=${requestedMemoryStoreId ?? "<none>"}; ` +
           `falling back to mint. Clear ELMER_MEMORY_STORE_ID and the ` +
           `memoryStoreId field in .elmer-state.json, then restart`,
@@ -947,6 +969,7 @@ export async function main(): Promise<BootHandles> {
       );
       memoryStoreId = await ensureMemoryStore(anthropic, {
         memoryStoreId: undefined,
+        logger,
       });
     }
     state = persistIfChanged(config.stateFile, state, {
@@ -962,6 +985,7 @@ export async function main(): Promise<BootHandles> {
     memoryStoreId,
     memoryInstructions:
       memoryStoreId === undefined ? undefined : MEMORY_PROTOCOL_BRIEF,
+    logger,
   });
   state = persistIfChanged(config.stateFile, state, { ...state, sessionId });
 
@@ -978,13 +1002,13 @@ export async function main(): Promise<BootHandles> {
     (!config.disableMemory &&
       (config.memoryStoreId ?? startState.memoryStoreId) !== memoryStoreId);
   if (config.cleanupOrphans && minted) {
-    logInfo("cleaning up orphaned Managed Agents resources");
+    logger.info("cleaning up orphaned Managed Agents resources");
     const counts = await cleanupOrphans(
       anthropic,
       { agentId, environmentId, sessionId, memoryStoreId },
-      (err) => logError("cleanup failed for one resource", err),
+      (err) => logger.error("cleanup failed for one resource", err),
     );
-    logInfo(
+    logger.info(
       `cleanup archived ${counts.agents} agent(s), ${counts.environments} environment(s), ` +
         `${counts.sessions} session(s), ${counts.memoryStores} memory store(s)`,
     );
@@ -1006,6 +1030,7 @@ export async function main(): Promise<BootHandles> {
   // entire production wiring.
   const priorityKeywords = parsePriorityKeywords(
     process.env.ELMER_PRIORITY_KEYWORDS,
+    logger,
   );
   const coalescer = createCoalescer({
     session,
@@ -1020,25 +1045,30 @@ export async function main(): Promise<BootHandles> {
       formatUserMessageWindow(events, ctx, nowMs),
     clock,
     onError: (err) => {
-      logError("coalescer turn error", err);
+      logger.error("coalescer turn error", err);
     },
-    // Observability: one line per coalesced-window fire. Also resets the
-    // per-turn `turnHadSuccessfulSend` flag so the "reply without send"
-    // guard checked in loggedRecordOutcome starts fresh.
+    // Observability: one structured `window` event per coalesced-window
+    // fire. Also resets the per-turn `turnHadSuccessfulSend` flag so the
+    // "reply without send" guard checked in loggedRecordOutcome starts
+    // fresh.
     onTurnFired: ({ threadKey, eventCount, isPriority }) => {
       turnHadSuccessfulSend = false;
-      logInfo(
-        `window thread=${threadKey} events=${eventCount}` +
-          (isPriority ? " priority=true" : "") +
-          " → turn",
-      );
+      logger.event("window", {
+        thread: threadKey,
+        events: eventCount,
+        priority: isPriority || undefined,
+        outcome: "turn",
+      });
     },
-    // Observability: one line per window the prefilter dropped (the
-    // agent was never invoked). Surfaces what the model didn't see.
+    // Observability: one `window` event per window the prefilter dropped
+    // with a synthesized outcome (the agent was never invoked).
     onPrefiltered: ({ threadKey, eventCount, outcome }) => {
-      logInfo(
-        `window thread=${threadKey} events=${eventCount} → ${outcome.decision} (${outcome.reason})`,
-      );
+      logger.event("window", {
+        thread: threadKey,
+        events: eventCount,
+        reason: outcome.reason,
+        outcome: outcome.decision,
+      });
     },
     // The bridge's cheap pre-filter — only consulted by the coalescer
     // for non-priority windows on threads that aren't in their sticky
@@ -1049,11 +1079,12 @@ export async function main(): Promise<BootHandles> {
       prefilterChannelIdxSet,
       priorityKeywords,
     }),
-    // Observability: one line per tool dispatch — including refractory blocks
-    // that never reach the inner facade. Suppress `report_outcome` because
-    // its decoded outcome is already logged via `loggedRecordOutcome`.
-    // Also feeds the `turnHadSuccessfulSend` flag — a non-error
-    // send_mesh_message result is what makes `decision:"reply"` a real reply.
+    // Observability: one `tool` event per tool dispatch — including
+    // refractory blocks that never reach the inner facade. Suppress
+    // `report_outcome` because its decoded outcome is already logged
+    // via `loggedRecordOutcome`. Also feeds the `turnHadSuccessfulSend`
+    // flag — a non-error send_mesh_message result is what makes
+    // `decision:"reply"` a real reply.
     onToolResult: ({ name, input, result, refractoryBlocked }) => {
       if (
         name === "send_mesh_message" &&
@@ -1062,22 +1093,28 @@ export async function main(): Promise<BootHandles> {
       ) {
         turnHadSuccessfulSend = true;
       }
-      const line = formatToolResult(name, input, result, refractoryBlocked);
-      if (line !== "") logInfo(line);
+      const fields = toolResultFields(name, input, result, refractoryBlocked);
+      if (fields !== undefined) logger.event("tool", fields);
     },
-    // Observability: one line per window the prefilter routed to passive.
+    // Observability: one `window` event per passive routing.
     onPassiveBuffered: ({ threadKey, eventCount, bufferSize, reason }) => {
-      logInfo(
-        `window thread=${threadKey} events=${eventCount} → passive ` +
-          `(buffered=${bufferSize}; ${reason})`,
-      );
+      logger.event("window", {
+        thread: threadKey,
+        events: eventCount,
+        buffered: bufferSize,
+        reason,
+        outcome: "passive",
+      });
     },
-    // Observability: one line per ambient turn fired (passive ceiling/cap
-    // reached, or passive buffer drained into a regular turn).
+    // Observability: one `ambient` event per ambient turn fired
+    // (passive ceiling/cap reached, or passive buffer drained into a
+    // regular turn).
     onAmbientFired: ({ threadKey, eventCount, cause }) => {
-      logInfo(
-        `ambient thread=${threadKey} events=${eventCount} cause=${cause}`,
-      );
+      logger.event("ambient", {
+        thread: threadKey,
+        events: eventCount,
+        cause,
+      });
     },
     tunables: {
       priorityKeywords,
@@ -1099,7 +1136,7 @@ export async function main(): Promise<BootHandles> {
     userMessageFactory: () =>
       buildAutonomousUserMessage({ memoryEnabled: !config.disableMemory }),
     onError: (err) => {
-      logError("supervisor turn error", err);
+      logger.error("supervisor turn error", err);
     },
   });
 
@@ -1116,20 +1153,20 @@ export async function main(): Promise<BootHandles> {
     clock,
     sink: coalescer,
     supervisor,
-    // Observability: one line per filter-survivor inbound event.
+    // Observability: one `inbound` event per filter-survivor inbound event.
     onInboundEvent: (event) => {
-      logInfo(formatInboundEvent(event));
+      logger.event("inbound", inboundEventFields(event));
     },
     onError: (err) => {
       // Failing turns / ingestion pulls must not tear the bridge down (PRD §3).
-      logError("bridge error (turn or ingestion)", err);
+      logger.error("bridge error (turn or ingestion)", err);
     },
   });
   recorder.attach(bridge);
 
-  logInfo(`starting bridge — sessionId=${sessionId} agentId=${agentId}`);
+  logger.info(`starting bridge — sessionId=${sessionId} agentId=${agentId}`);
   await bridge.start();
-  logInfo("bridge running");
+  logger.info("bridge running");
 
   // Boot announce: one flood advert + one short message on the admin
   // channel so operators monitoring it know the bridge is up (e.g. after
@@ -1144,14 +1181,15 @@ export async function main(): Promise<BootHandles> {
       adminChannelIdx,
       agentId,
       toolCount: tools.length,
+      logger,
     });
   }
 
   const shutdown = async (): Promise<void> => {
-    logInfo("shutting down bridge");
+    logger.info("shutting down bridge");
     await bridge.stop();
     await mcp.close();
-    logInfo("shutdown complete");
+    logger.info("shutdown complete");
   };
 
   return { mcp, clock, bridge, shutdown };
@@ -1161,9 +1199,17 @@ export async function main(): Promise<BootHandles> {
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err: unknown) => {
     if (err instanceof ConfigError) {
+      // Pre-logger failure path: config didn't load, so we don't yet
+      // know whether the operator wants text or JSON output. Use the
+      // raw stderr.write fallback — the message is short and self-
+      // describing.
       process.stderr.write(`config error: ${err.message}\n`);
     } else {
-      logError("fatal", err);
+      // Same fallback for any other pre/post-logger fatal — the logger
+      // may or may not exist depending on how far boot got, so emit a
+      // plain stderr line.
+      const detail = err instanceof Error ? err.stack ?? err.message : String(err);
+      process.stderr.write(`meshcore-elmer: fatal: ${detail}\n`);
     }
     process.exitCode = 1;
   });

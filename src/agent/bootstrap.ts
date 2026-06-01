@@ -21,6 +21,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 
 import type { ElmerConfig } from "../config.js";
+import type { Logger } from "../logger.js";
 import type { CustomToolDef } from "./session.js";
 
 /** The agent's human-readable name (PRD §6 — used by humans / dashboards). */
@@ -64,6 +65,14 @@ export interface EnsureAgentInputs {
    * at boot will surface.
    */
   enableAgentToolset?: boolean;
+  /**
+   * Optional structured logger — production passes the
+   * `createLogger`-built instance so bootstrap output respects
+   * `ELMER_LOG_FORMAT`. Absent (tests) ⇒ raw stderr fallback, so the
+   * test corpus keeps working without threading a logger through every
+   * fixture.
+   */
+  logger?: Logger;
 }
 
 /**
@@ -106,7 +115,12 @@ export async function ensureAgent(
     // agent version via `beta.agents.versions.create` when the fingerprint
     // diverges from the retrieved agent. See the drift caveat above.
     const existing = await client.beta.agents.retrieve(inputs.agentId);
-    warnOnToolDrift(existing, inputs.tools, inputs.enableAgentToolset === true);
+    warnOnToolDrift(
+      existing,
+      inputs.tools,
+      inputs.enableAgentToolset === true,
+      inputs.logger,
+    );
     return existing.id;
   }
   const customTools = inputs.tools.map((t) => ({
@@ -139,10 +153,26 @@ export async function ensureAgent(
     system: inputs.system ?? null,
     tools,
   });
-  process.stderr.write(
-    `meshcore-elmer: created agent ${created.id} — persist as ELMER_AGENT_ID\n`,
+  logBootstrap(
+    inputs.logger,
+    `created agent ${created.id} — persist as ELMER_AGENT_ID`,
   );
   return created.id;
+}
+
+/**
+ * Bootstrap functions are called once at startup. Production passes a
+ * structured `Logger` from `createLogger(...)` so the message respects
+ * `ELMER_LOG_FORMAT`. Tests omit it — the fallback is the prior raw
+ * `meshcore-elmer: …` stderr line so the test corpus keeps working
+ * without a fixture change.
+ */
+function logBootstrap(logger: Logger | undefined, msg: string): void {
+  if (logger !== undefined) {
+    logger.info(msg);
+    return;
+  }
+  process.stderr.write(`meshcore-elmer: ${msg}\n`);
 }
 
 /**
@@ -173,6 +203,7 @@ function warnOnToolDrift(
   existingAgent: unknown,
   localTools: CustomToolDef[],
   enableAgentToolset: boolean,
+  logger: Logger | undefined,
 ): void {
   const remoteToolsRaw = (existingAgent as { tools?: unknown }).tools;
   if (!Array.isArray(remoteToolsRaw)) return;
@@ -213,22 +244,34 @@ function warnOnToolDrift(
   // file must both be cleared before the next start — the state file is
   // re-written on every retrieve, so `rm` once before unsetting the env
   // var leaves a stale agentId behind on the next run.
-  let msg = `meshcore-elmer: WARNING — agent ${idLabel} tool registry drifts from this bridge build.\n`;
+  const parts: string[] = [
+    `agent ${idLabel} tool registry drifts from this bridge build.`,
+  ];
   if (toolsetMismatch) {
-    msg += remoteHasToolset
-      ? `  toolset mismatch: agent has agent_toolset_20260401 but local config has memory disabled (ELMER_DISABLE_MEMORY=true)\n`
-      : `  toolset mismatch: local config has memory enabled but agent has no agent_toolset_20260401 — agent cannot read/write /mnt/memory/\n`;
+    parts.push(
+      remoteHasToolset
+        ? "toolset mismatch: agent has agent_toolset_20260401 but local config has memory disabled (ELMER_DISABLE_MEMORY=true)"
+        : "toolset mismatch: local config has memory enabled but agent has no agent_toolset_20260401 — agent cannot read/write /mnt/memory/",
+    );
   }
   if (missingOnAgent.length > 0 || extraOnAgent.length > 0) {
-    msg +=
-      `  missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}\n` +
-      `  extra on agent:   ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}\n`;
+    parts.push(
+      `missing on agent: ${missingOnAgent.length === 0 ? "(none)" : missingOnAgent.join(", ")}`,
+    );
+    parts.push(
+      `extra on agent: ${extraOnAgent.length === 0 ? "(none)" : extraOnAgent.join(", ")}`,
+    );
   }
-  msg +=
-    `  To mint a fresh agent (old session's network memory will be lost):\n` +
-    `    bun run dev:fresh\n` +
-    `  (or manually: unset ELMER_AGENT_ID && rm .elmer-state.json && bun run dev)\n`;
-  process.stderr.write(msg);
+  parts.push(
+    "To mint a fresh agent (old session's network memory will be lost): `bun run dev:fresh` " +
+      "(or manually: unset ELMER_AGENT_ID && rm .elmer-state.json && bun run dev)",
+  );
+  const message = parts.join(" — ");
+  if (logger !== undefined) {
+    logger.warn(message);
+    return;
+  }
+  process.stderr.write(`meshcore-elmer: WARNING — ${message}\n`);
 }
 
 /**
@@ -245,7 +288,7 @@ function warnOnToolDrift(
  */
 export async function ensureMemoryStore(
   client: Anthropic,
-  config: Pick<ElmerConfig, "memoryStoreId">,
+  config: Pick<ElmerConfig, "memoryStoreId"> & { logger?: Logger },
 ): Promise<string> {
   if (config.memoryStoreId !== undefined) {
     const existing = await client.beta.memoryStores.retrieve(
@@ -257,8 +300,9 @@ export async function ensureMemoryStore(
     name: MEMORY_STORE_NAME,
     description: MEMORY_STORE_DESCRIPTION,
   });
-  process.stderr.write(
-    `meshcore-elmer: created memory store ${created.id} — persist as ELMER_MEMORY_STORE_ID\n`,
+  logBootstrap(
+    config.logger,
+    `created memory store ${created.id} — persist as ELMER_MEMORY_STORE_ID`,
   );
   return created.id;
 }
@@ -271,7 +315,7 @@ export async function ensureMemoryStore(
  */
 export async function ensureEnvironment(
   client: Anthropic,
-  config: Pick<ElmerConfig, "environmentId">,
+  config: Pick<ElmerConfig, "environmentId"> & { logger?: Logger },
 ): Promise<string> {
   if (config.environmentId !== undefined) {
     const existing = await client.beta.environments.retrieve(
@@ -282,8 +326,9 @@ export async function ensureEnvironment(
   const created = await client.beta.environments.create({
     name: ENVIRONMENT_NAME,
   });
-  process.stderr.write(
-    `meshcore-elmer: created environment ${created.id} — persist as ELMER_ENVIRONMENT_ID\n`,
+  logBootstrap(
+    config.logger,
+    `created environment ${created.id} — persist as ELMER_ENVIRONMENT_ID`,
   );
   return created.id;
 }
@@ -317,6 +362,12 @@ export interface EnsureSessionInputs {
    * cached prompt prefix.
    */
   memoryInstructions?: string;
+  /**
+   * Optional structured logger — same opt-in shape as
+   * {@link EnsureAgentInputs.logger}. Production wires the
+   * `createLogger`-built instance from `src/index.ts`; tests omit it.
+   */
+  logger?: Logger;
 }
 
 /**
@@ -352,8 +403,9 @@ export async function ensureSession(
     environment_id: inputs.environmentId,
     ...(resources.length > 0 ? { resources } : {}),
   });
-  process.stderr.write(
-    `meshcore-elmer: created session ${created.id} — persist as ELMER_SESSION_ID\n`,
+  logBootstrap(
+    inputs.logger,
+    `created session ${created.id} — persist as ELMER_SESSION_ID`,
   );
   return created.id;
 }

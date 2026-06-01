@@ -230,4 +230,34 @@ describe("loadConfig", () => {
       }
     });
   });
+
+  describe("log format", () => {
+    it("defaults to 'text' when ELMER_LOG_FORMAT is absent", () => {
+      const cfg = loadConfig({ ...baseEnv });
+      expect(cfg.logFormat).toBe("text");
+    });
+
+    it("accepts 'text' and 'json' (case-insensitive)", () => {
+      expect(loadConfig({ ...baseEnv, ELMER_LOG_FORMAT: "text" }).logFormat).toBe(
+        "text",
+      );
+      expect(loadConfig({ ...baseEnv, ELMER_LOG_FORMAT: "json" }).logFormat).toBe(
+        "json",
+      );
+      expect(loadConfig({ ...baseEnv, ELMER_LOG_FORMAT: "JSON" }).logFormat).toBe(
+        "json",
+      );
+      expect(
+        loadConfig({ ...baseEnv, ELMER_LOG_FORMAT: "  Text " }).logFormat,
+      ).toBe("text");
+    });
+
+    it("rejects an unknown ELMER_LOG_FORMAT value", () => {
+      for (const bad of ["jsonl", "yaml", "structured", "false"]) {
+        expect(() =>
+          loadConfig({ ...baseEnv, ELMER_LOG_FORMAT: bad }),
+        ).toThrow(/ELMER_LOG_FORMAT/);
+      }
+    });
+  });
 });
