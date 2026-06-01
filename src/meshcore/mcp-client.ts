@@ -487,6 +487,83 @@ export class MeshcoreMcpClient {
   }
 
   /**
+   * `export_contact` — return a contact's advert-packet bytes (hex) so they
+   * can be imported by another node. Omit `target` to export the home node's
+   * own advert (useful when an operator asks the bridge to share its
+   * identity off-mesh).
+   *
+   * Read-only companion call; no mesh traffic.
+   */
+  async exportContact(
+    target?: string,
+  ): Promise<{ name: string; publicKey: string; advertHex: string }> {
+    const args: Record<string, unknown> = {};
+    if (target !== undefined) args.target = target;
+    return this.callStructured<{
+      name: string;
+      publicKey: string;
+      advertHex: string;
+    }>("export_contact", args);
+  }
+
+  /**
+   * `import_contact` — add a contact to the local roster from its advert-
+   * packet bytes (typically obtained from another node's `export_contact`).
+   * Local-only companion call; no mesh traffic until subsequent sends.
+   */
+  async importContact(
+    advertHex: string,
+  ): Promise<{ imported: true; lengthBytes: number }> {
+    return this.callStructured<{ imported: true; lengthBytes: number }>(
+      "import_contact",
+      { advertHex },
+    );
+  }
+
+  /**
+   * `remove_contact` — drop a contact from the local roster. Local-only;
+   * the contact may reappear if its advert is heard again under auto-add
+   * mode (see {@link setAutoAddContacts}).
+   */
+  async removeContact(
+    target: string,
+  ): Promise<{ name: string; publicKey: string }> {
+    return this.callStructured<{ name: string; publicKey: string }>(
+      "remove_contact",
+      { target },
+    );
+  }
+
+  /**
+   * `share_contact` — broadcast a contact's advert across the mesh so other
+   * nodes can route to it without having heard its own transmissions.
+   * **Sends mesh traffic** — costs airtime.
+   */
+  async shareContact(
+    target: string,
+  ): Promise<{ name: string; publicKey: string }> {
+    return this.callStructured<{ name: string; publicKey: string }>(
+      "share_contact",
+      { target },
+    );
+  }
+
+  /**
+   * `reset_path` — clear the local cached forwarding path to a contact so
+   * the next direct send re-discovers the route. Local-only state change;
+   * no mesh traffic until a subsequent send. Useful when a known path has
+   * gone stale (repeater rebooted, topology changed).
+   */
+  async resetContactPath(
+    target: string,
+  ): Promise<{ name: string; publicKey: string }> {
+    return this.callStructured<{ name: string; publicKey: string }>(
+      "reset_path",
+      { target },
+    );
+  }
+
+  /**
    * Fold one pulled batch into the cursor/dedupe state, returning only the
    * genuinely-new events — the shared core of the seeding pull and every
    * notify-driven pull.

@@ -96,24 +96,30 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
       },
     });
 
-    // The facade registers exactly the twelve tools (PRD §7 plus the
-    // operator-DM extension: join_channel + join_hashtag_channel +
+    // The facade registers exactly the seventeen tools (PRD §7 plus
+    // the operator-DM extension: join_channel + join_hashtag_channel +
     // set_node_password + forget_node_password, plus the get_channels
-    // read tool).
+    // read tool, plus the meshcore-mcp 0.1.5+ contact-management
+    // surface: export/import/remove/share/reset_path).
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         "admin_command",
+        "export_contact",
         "forget_node_password",
         "get_channels",
         "get_contacts",
         "get_node_status",
         "get_recent_activity",
         "get_telemetry",
+        "import_contact",
         "join_channel",
         "join_hashtag_channel",
+        "remove_contact",
         "report_outcome",
+        "reset_path",
         "send_mesh_message",
         "set_node_password",
+        "share_contact",
       ].sort(),
     );
 

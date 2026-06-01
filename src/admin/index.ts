@@ -463,6 +463,65 @@ function readStringProp(input: unknown, key: string): string | undefined {
   return typeof v === "string" ? v : undefined;
 }
 
+/**
+ * Gate the contact-management facade tools (`import_contact`,
+ * `remove_contact`, `share_contact`, `reset_path`). All operate on the
+ * home node's contact roster / path cache — there is no per-node
+ * dimension to look up policy on, so the gate targets the home node
+ * uniformly. Tier varies per tool so the authority requirement
+ * matches the operation's blast radius:
+ *
+ *  - `import_contact`  config       → operator+confirm (adds entry)
+ *  - `remove_contact`  destructive  → operator (drops entry; reversible
+ *                                     via re-import or auto-add)
+ *  - `share_contact`   config       → operator+confirm (sends mesh
+ *                                     traffic; airtime cost)
+ *  - `reset_path`      benign       → autonomous OK (clears local
+ *                                     cache; auto-rediscovers on next
+ *                                     send; useful during scheduled
+ *                                     checks)
+ *
+ * `export_contact` is read-only and **not gated** — it bypasses the
+ * wrap entirely (no entry in {@link GATED_TOOL_HANDLERS}).
+ *
+ * The shape mirrors {@link makeCredentialGate}: hardcoded targetNode
+ * (the home node) since these tools have no per-node argument; the
+ * required-authority is the per-tier value from {@link AdminPolicy}
+ * (so an operator override pinning `config: operator` on home would
+ * relax `import_contact` / `share_contact` from operator+confirm to
+ * operator). Every branch writes one {@link AdminAuditRecord}; audit
+ * redaction strips params / resultSummary by default for any tool
+ * not in `KNOWN_NON_SECRET_COMMANDS`.
+ */
+function makeContactGate(
+  command:
+    | "import_contact"
+    | "remove_contact"
+    | "share_contact"
+    | "reset_path",
+  tier: RiskTier,
+): GatedToolHandler {
+  return async (gate) => {
+    const { inputs, resolveOpts, ctx } = gate;
+    const resolved = resolveTurnAuthority(ctx, resolveOpts);
+    const baseRec = {
+      ts: 0 as const,
+      targetNode: inputs.homeNodeName,
+      command,
+      tier,
+      ...authorityFields(resolved),
+      requiredAuthority: inputs.policy.required(inputs.homeNodeName, tier),
+      trigger: triggerOf(ctx),
+    };
+    return runGateDecision({
+      gate,
+      resolved,
+      baseRec,
+      errorLabel: command,
+    });
+  };
+}
+
 /** Operator-gated tools. Add a new entry to gate a new tool — no switch edit. */
 const GATED_TOOL_HANDLERS: ReadonlyMap<string, GatedToolHandler> = new Map([
   [TOOL_NAMES.ADMIN_COMMAND, handleAdminCommand],
@@ -473,6 +532,10 @@ const GATED_TOOL_HANDLERS: ReadonlyMap<string, GatedToolHandler> = new Map([
   ],
   [TOOL_NAMES.SET_NODE_PASSWORD, makeCredentialGate("set_node_password")],
   [TOOL_NAMES.FORGET_NODE_PASSWORD, makeCredentialGate("forget_node_password")],
+  [TOOL_NAMES.IMPORT_CONTACT, makeContactGate("import_contact", "config")],
+  [TOOL_NAMES.REMOVE_CONTACT, makeContactGate("remove_contact", "destructive")],
+  [TOOL_NAMES.SHARE_CONTACT, makeContactGate("share_contact", "config")],
+  [TOOL_NAMES.RESET_PATH, makeContactGate("reset_path", "benign")],
 ]);
 
 // ---------------------------------------------------------------------------

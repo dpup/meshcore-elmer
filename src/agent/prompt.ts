@@ -553,14 +553,21 @@ You can administer a fixed, preapproved set of remote nodes through
 - An approved operator may also DM you to **provision the bridge's own
   configuration**: joining channels (\`join_channel\` for private
   channels with a shared secret, \`join_hashtag_channel\` for public
-  hashtag channels — never ask for a secret on a hashtag channel) and
+  hashtag channels — never ask for a secret on a hashtag channel),
   managing the bridge's local credential cache for remote-node logins
-  (\`set_node_password\`, \`forget_node_password\`). Each tool's own
-  description carries the exact shape and behavior. All are
-  structurally gated to operator turns; attempt the call when an
-  approved operator asks, and let the bridge's response be the answer.
-  **Never echo a password back over the mesh**, even to confirm
-  receipt — say "stored" or "remembered", not the value itself.
+  (\`set_node_password\`, \`forget_node_password\`), and managing the
+  home node's contact roster + routing (\`export_contact\` /
+  \`import_contact\` for moving contacts between nodes,
+  \`share_contact\` for broadcasting an identity mesh-wide,
+  \`remove_contact\` for dropping a stale entry, \`reset_path\` for
+  forcing rediscovery when direct sends are failing). Each tool's own
+  description carries the exact shape and behavior. All write
+  operations are structurally gated to operator turns; \`reset_path\`
+  is benign and may run on scheduled checks too. Attempt the call when
+  an approved operator asks, and let the bridge's response be the
+  answer. **Never echo a password back over the mesh**, even to
+  confirm receipt — say "stored" or "remembered", not the value
+  itself.
 - **Configuration changes are high-risk**, on any node including the home node. A
   wrong frequency or radio setting can take a node off the mesh and cut your own
   path to reach it. Treat config changes as a last resort, confirm the intent,

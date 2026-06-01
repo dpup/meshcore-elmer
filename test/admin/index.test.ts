@@ -709,5 +709,139 @@ describe("withAdminAuthz — audit record trigger context", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Contact-management gating (meshcore-mcp 0.1.5+ wrap, src/admin/index.ts
+// makeContactGate). Mirrors the audit + decision shape join_channel /
+// set_node_password produce; each tier maps the operation to the right
+// authority requirement.
+// ---------------------------------------------------------------------------
+
+describe("withAdminAuthz — contact-management tools", () => {
+  it("export_contact passes through (read-only, not in GATED_TOOL_HANDLERS)", async () => {
+    const { executor: inner, calls } = recordingExecutor("exported");
+    const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
+    const r = await wrap("export_contact", { target: "alice" }, CTX_DM);
+    expect(r.content).toBe("exported");
+    expect(calls).toHaveLength(1);
+    expect(audit).toEqual([]); // no admin audit for ungated tools
+  });
+
+  it("reset_path: tier=benign → autonomous turn allowed; audited", async () => {
+    const { executor: inner, calls } = recordingExecutor("path cleared");
+    const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
+    const r = await wrap(
+      "reset_path",
+      { target: "rocky-ridge" },
+      CTX_AUTONOMOUS,
+    );
+    expect(r.content).toBe("path cleared");
+    expect(calls).toHaveLength(1);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      command: "reset_path",
+      tier: "benign",
+      targetNode: HOME,
+      turnAuthority: "autonomous",
+      requiredAuthority: "autonomous",
+      decision: "allow",
+      outcome: "executed",
+    });
+  });
+
+  it("import_contact: tier=config → operator+confirm required; auto-approved confirmer dispatches", async () => {
+    const { executor: inner, calls } = recordingExecutor("imported");
+    const { confirmer, requests } = approvingConfirmer();
+    const opKey = "abcdef123456";
+    const { wrap, audit } = buildWrap(
+      {},
+      confirmer,
+      inner,
+      { operatorPubkeys: [opKey] },
+    );
+    const r = await wrap(
+      "import_contact",
+      { advertHex: "deadbeef" },
+      { kind: "contact", contactKey: opKey, decryptVerified: true },
+    );
+    expect(r.content).toBe("imported");
+    expect(calls).toHaveLength(1);
+    expect(requests).toHaveLength(1); // operator+confirm fired the confirmer
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      command: "import_contact",
+      tier: "config",
+      targetNode: HOME,
+      turnAuthority: "operator",
+      requiredAuthority: "operator+confirm",
+      decision: "confirm-approved",
+      outcome: "executed",
+    });
+  });
+
+  it("share_contact: tier=config → autonomous turn rejected", async () => {
+    const { executor: inner, calls } = recordingExecutor();
+    const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
+    const r = await wrap(
+      "share_contact",
+      { target: "alice" },
+      CTX_AUTONOMOUS,
+    );
+    expect(r.content).toMatch(/^error:/);
+    expect(r.content).toContain("share_contact rejected");
+    expect(calls).toHaveLength(0); // inner never reached
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      command: "share_contact",
+      tier: "config",
+      targetNode: HOME,
+      turnAuthority: "autonomous",
+      requiredAuthority: "operator+confirm",
+      decision: "rejected",
+    });
+  });
+
+  it("remove_contact: tier=destructive → operator (no confirm); DM operator allowed", async () => {
+    const { executor: inner, calls } = recordingExecutor("removed");
+    const opKey = "abcdef123456";
+    const { wrap, audit } = buildWrap(
+      {},
+      noopConfirmer(),
+      inner,
+      { operatorPubkeys: [opKey] },
+    );
+    const r = await wrap(
+      "remove_contact",
+      { target: "rocky-ridge" },
+      { kind: "contact", contactKey: opKey, decryptVerified: true },
+    );
+    expect(r.content).toBe("removed");
+    expect(calls).toHaveLength(1);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      command: "remove_contact",
+      tier: "destructive",
+      targetNode: HOME,
+      turnAuthority: "operator",
+      requiredAuthority: "operator",
+      decision: "allow",
+      outcome: "executed",
+    });
+  });
+
+  it("remove_contact: public-channel turn rejected (no operator authority)", async () => {
+    const { executor: inner, calls } = recordingExecutor();
+    const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
+    const r = await wrap(
+      "remove_contact",
+      { target: "rocky-ridge" },
+      CTX_PUBLIC_CHANNEL,
+    );
+    expect(r.content).toMatch(/^error:/);
+    expect(r.content).toContain("remove_contact rejected");
+    expect(calls).toHaveLength(0);
+    expect(audit[0]?.decision).toBe("rejected");
+  });
+});
+
 // Suppress unused warnings for test helpers above.
 export type _unused = ToolResult;

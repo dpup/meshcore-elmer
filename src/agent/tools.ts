@@ -75,6 +75,11 @@ export const TOOL_NAMES = {
   JOIN_HASHTAG_CHANNEL: "join_hashtag_channel",
   SET_NODE_PASSWORD: "set_node_password",
   FORGET_NODE_PASSWORD: "forget_node_password",
+  EXPORT_CONTACT: "export_contact",
+  IMPORT_CONTACT: "import_contact",
+  REMOVE_CONTACT: "remove_contact",
+  SHARE_CONTACT: "share_contact",
+  RESET_PATH: "reset_path",
   REPORT_OUTCOME: "report_outcome",
 } as const;
 
@@ -163,6 +168,11 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
     JOIN_HASHTAG_CHANNEL_DEF,
     SET_NODE_PASSWORD_DEF,
     FORGET_NODE_PASSWORD_DEF,
+    EXPORT_CONTACT_DEF,
+    IMPORT_CONTACT_DEF,
+    REMOVE_CONTACT_DEF,
+    SHARE_CONTACT_DEF,
+    RESET_PATH_DEF,
     REPORT_OUTCOME_DEF,
   ];
 
@@ -195,6 +205,16 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
           return await handleSetNodePassword(inputs.mcp, input);
         case TOOL_NAMES.FORGET_NODE_PASSWORD:
           return await handleForgetNodePassword(inputs.mcp, input);
+        case TOOL_NAMES.EXPORT_CONTACT:
+          return await handleExportContact(inputs.mcp, input);
+        case TOOL_NAMES.IMPORT_CONTACT:
+          return await handleImportContact(inputs.mcp, input);
+        case TOOL_NAMES.REMOVE_CONTACT:
+          return await handleRemoveContact(inputs.mcp, input);
+        case TOOL_NAMES.SHARE_CONTACT:
+          return await handleShareContact(inputs.mcp, input);
+        case TOOL_NAMES.RESET_PATH:
+          return await handleResetPath(inputs.mcp, input);
         case TOOL_NAMES.REPORT_OUTCOME:
           return await handleReportOutcome(
             inputs.recordOutcome,
@@ -512,6 +532,109 @@ const FORGET_NODE_PASSWORD_DEF: CustomToolDef = {
   },
 };
 
+const EXPORT_CONTACT_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.EXPORT_CONTACT,
+  description:
+    "Return the advert-packet bytes (hex) for a contact, suitable for " +
+    "another node's `import_contact`. Omit `target` to export the home " +
+    "node's own advert — useful when an operator asks the bridge to " +
+    "share its identity off-mesh. Read-only, no airtime.",
+  input_schema: {
+    type: "object",
+    properties: {
+      target: {
+        type: "string",
+        description:
+          "Contact name or hex public-key prefix. Omit to export the home node.",
+      },
+    },
+  },
+};
+
+const IMPORT_CONTACT_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.IMPORT_CONTACT,
+  description:
+    "Add a contact to the home roster from its advert-packet bytes " +
+    "(hex). Use when an operator hands you an advert string they got " +
+    "from another node's `export_contact` (or off-mesh — QR scan, " +
+    "shared text). The contact appears in `get_contacts` after this. " +
+    "Local-only, no airtime.",
+  input_schema: {
+    type: "object",
+    properties: {
+      advertHex: {
+        type: "string",
+        description:
+          "The advert packet as hex bytes (even-length, lowercase). Output of another node's export_contact.",
+      },
+    },
+    required: ["advertHex"],
+  },
+};
+
+const REMOVE_CONTACT_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.REMOVE_CONTACT,
+  description:
+    "Drop a contact from the home roster. Local-only — does not tell " +
+    "any other node. The contact may reappear if its advert is heard " +
+    "again under auto-add mode; if an operator wants a sticky removal, " +
+    "follow with an admin instruction to disable auto-add (see " +
+    "`get_node_status` for the current `auto_add_contacts` setting).",
+  input_schema: {
+    type: "object",
+    properties: {
+      target: {
+        type: "string",
+        description: "Contact name or hex public-key prefix to remove.",
+      },
+    },
+    required: ["target"],
+  },
+};
+
+const SHARE_CONTACT_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.SHARE_CONTACT,
+  description:
+    "Broadcast a contact's advert mesh-wide so other nodes can route to " +
+    "it without having heard its own transmissions. Costs airtime — " +
+    "use only when an operator asks you to propagate an identity (e.g. " +
+    "a new node that's having trouble being discovered).",
+  input_schema: {
+    type: "object",
+    properties: {
+      target: {
+        type: "string",
+        description: "Contact name or hex public-key prefix whose advert to share.",
+      },
+    },
+    required: ["target"],
+  },
+};
+
+const RESET_PATH_DEF: CustomToolDef = {
+  type: "custom",
+  name: TOOL_NAMES.RESET_PATH,
+  description:
+    "Clear the cached forwarding path to a contact so the next direct " +
+    "send re-discovers the route. Use when direct sends are failing or " +
+    "taking longer than expected (a repeater rebooted, topology " +
+    "changed). Local state change only, no airtime.",
+  input_schema: {
+    type: "object",
+    properties: {
+      target: {
+        type: "string",
+        description: "Contact name or hex public-key prefix.",
+      },
+    },
+    required: ["target"],
+  },
+};
+
 const REPORT_OUTCOME_DEF: CustomToolDef = {
   type: "custom",
   name: TOOL_NAMES.REPORT_OUTCOME,
@@ -733,6 +856,96 @@ async function handleForgetNodePassword(
       ? `forgot credential for ${result.node}`
       : `no stored credential for ${result.node} (no-op)`,
   };
+}
+
+/** `export_contact` — read-only companion call; no airtime. */
+async function handleExportContact(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const target = readStringProp(input, "target");
+  const result = await mcp.exportContact(target);
+  return {
+    content:
+      `exported "${result.name}" pubkey=${result.publicKey} ` +
+      `advert_bytes=${result.advertHex.length / 2} advert_hex=${result.advertHex}`,
+  };
+}
+
+/** `import_contact` — local-only companion call; no airtime. */
+async function handleImportContact(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const advertHex = readStringProp(input, "advertHex");
+  if (advertHex === undefined || advertHex.trim() === "") {
+    return errorResult("import_contact requires `advertHex` (string)");
+  }
+  if (!/^([0-9a-fA-F]{2})+$/u.test(advertHex)) {
+    return errorResult(
+      "import_contact `advertHex` must be an even-length hex byte string",
+    );
+  }
+  const result = await mcp.importContact(advertHex);
+  return {
+    content: `imported contact from ${result.lengthBytes} advert bytes`,
+  };
+}
+
+/** `remove_contact` — local-only; the contact may reappear via auto-add. */
+async function handleRemoveContact(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const target = readStringProp(input, "target");
+  if (target === undefined || target.trim() === "") {
+    return errorResult("remove_contact requires `target` (name or hex prefix)");
+  }
+  const result = await mcp.removeContact(target);
+  return {
+    content: `removed "${result.name}" from contacts (pubkey=${result.publicKey})`,
+  };
+}
+
+/** `share_contact` — broadcasts a contact's advert; costs airtime. */
+async function handleShareContact(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const target = readStringProp(input, "target");
+  if (target === undefined || target.trim() === "") {
+    return errorResult("share_contact requires `target` (name or hex prefix)");
+  }
+  const result = await mcp.shareContact(target);
+  return {
+    content: `shared "${result.name}"'s advert mesh-wide (pubkey=${result.publicKey})`,
+  };
+}
+
+/** `reset_path` — clears local path cache; no airtime. */
+async function handleResetPath(
+  mcp: MeshcoreMcpClient,
+  input: unknown,
+): Promise<ToolResult> {
+  const target = readStringProp(input, "target");
+  if (target === undefined || target.trim() === "") {
+    return errorResult("reset_path requires `target` (name or hex prefix)");
+  }
+  const result = await mcp.resetContactPath(target);
+  return {
+    content:
+      `cleared cached path to "${result.name}" — next direct send ` +
+      `re-discovers (pubkey=${result.publicKey})`,
+  };
+}
+
+/** Pull a string prop off an input object; trim and return undefined for blanks. */
+function readStringProp(input: unknown, key: string): string | undefined {
+  if (input === null || typeof input !== "object") return undefined;
+  const v = (input as Record<string, unknown>)[key];
+  if (typeof v !== "string") return undefined;
+  const trimmed = v.trim();
+  return trimmed === "" ? undefined : trimmed;
 }
 
 /**

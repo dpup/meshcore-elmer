@@ -99,21 +99,26 @@ describe("M3 facade tool schemas — API compatibility (regression)", () => {
     },
   );
 
-  it("ships exactly the twelve facade tools", () => {
+  it("ships exactly the seventeen facade tools", () => {
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
         "admin_command",
+        "export_contact",
         "forget_node_password",
         "get_channels",
         "get_contacts",
         "get_node_status",
         "get_recent_activity",
         "get_telemetry",
+        "import_contact",
         "join_channel",
         "join_hashtag_channel",
+        "remove_contact",
         "report_outcome",
+        "reset_path",
         "send_mesh_message",
         "set_node_password",
+        "share_contact",
       ].sort(),
     );
   });

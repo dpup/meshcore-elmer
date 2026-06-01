@@ -303,6 +303,179 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
     ]);
   });
 
+  describe("contact-management facade tools (meshcore-mcp 0.1.5+ wrap)", () => {
+    /**
+     * Stub MCP client that records each contact-tool call and returns
+     * a deterministic structured result. Every non-contact method
+     * traps so the test catches an unexpected dispatch.
+     */
+    function recordingContactMcp(): {
+      mcp: MeshcoreMcpClient;
+      calls: Array<{ method: string; args: unknown }>;
+    } {
+      const calls: Array<{ method: string; args: unknown }> = [];
+      const trap = (): never => {
+        throw new Error("unexpected mcp call");
+      };
+      const mcp = {
+        exportContact: async (target?: string) => {
+          calls.push({ method: "exportContact", args: { target } });
+          return {
+            name: target ?? "home",
+            publicKey: "abcd1234",
+            advertHex: "deadbeefcafe",
+          };
+        },
+        importContact: async (advertHex: string) => {
+          calls.push({ method: "importContact", args: { advertHex } });
+          return { imported: true as const, lengthBytes: advertHex.length / 2 };
+        },
+        removeContact: async (target: string) => {
+          calls.push({ method: "removeContact", args: { target } });
+          return { name: target, publicKey: "fffffff1" };
+        },
+        shareContact: async (target: string) => {
+          calls.push({ method: "shareContact", args: { target } });
+          return { name: target, publicKey: "fffffff2" };
+        },
+        resetContactPath: async (target: string) => {
+          calls.push({ method: "resetContactPath", args: { target } });
+          return { name: target, publicKey: "fffffff3" };
+        },
+        getNodeHealth: trap,
+        surveyMesh: trap,
+        sendMessage: trap,
+        admin: trap,
+        getRecentTraffic: trap,
+      } as unknown as MeshcoreMcpClient;
+      return { mcp, calls };
+    }
+
+    function makeExec(mcp: MeshcoreMcpClient): {
+      executor: import("../../src/agent/session.js").ToolExecutor;
+    } {
+      const { executor } = createTools({
+        mcp,
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+      });
+      return { executor };
+    }
+
+    it("export_contact: forwards optional target; returns name + pubkey + advert hex", async () => {
+      const { mcp, calls } = recordingContactMcp();
+      const { executor } = makeExec(mcp);
+      const r = await executor(
+        "export_contact",
+        { target: "alice" },
+        channelCtx,
+      );
+      expect(r.content).toContain('exported "alice"');
+      expect(r.content).toContain("pubkey=abcd1234");
+      expect(r.content).toContain("advert_bytes=6"); // deadbeefcafe = 6 bytes
+      expect(r.content).toContain("advert_hex=deadbeefcafe");
+      expect(calls).toEqual([
+        { method: "exportContact", args: { target: "alice" } },
+      ]);
+    });
+
+    it("export_contact: omitted target → home node", async () => {
+      const { mcp, calls } = recordingContactMcp();
+      const { executor } = makeExec(mcp);
+      const r = await executor("export_contact", {}, channelCtx);
+      expect(r.content).toContain('exported "home"');
+      expect(calls).toEqual([
+        { method: "exportContact", args: { target: undefined } },
+      ]);
+    });
+
+    it("import_contact: validates even-length hex; forwards to MCP", async () => {
+      const { mcp, calls } = recordingContactMcp();
+      const { executor } = makeExec(mcp);
+
+      // Missing advertHex.
+      const missing = await executor("import_contact", {}, channelCtx);
+      expect(missing.content).toMatch(/^error:/);
+      expect(missing.content).toContain("advertHex");
+      expect(calls).toEqual([]);
+
+      // Odd-length hex.
+      const odd = await executor(
+        "import_contact",
+        { advertHex: "abc" },
+        channelCtx,
+      );
+      expect(odd.content).toMatch(/^error:/);
+      expect(odd.content).toContain("even-length hex");
+      expect(calls).toEqual([]);
+
+      // Non-hex chars.
+      const notHex = await executor(
+        "import_contact",
+        { advertHex: "xyzz" },
+        channelCtx,
+      );
+      expect(notHex.content).toMatch(/^error:/);
+
+      // Valid call.
+      const ok = await executor(
+        "import_contact",
+        { advertHex: "deadbeef" },
+        channelCtx,
+      );
+      expect(ok.content).toContain("imported contact from 4 advert bytes");
+      expect(calls).toEqual([
+        { method: "importContact", args: { advertHex: "deadbeef" } },
+      ]);
+    });
+
+    it("remove_contact: requires target; dispatches and summarizes", async () => {
+      const { mcp, calls } = recordingContactMcp();
+      const { executor } = makeExec(mcp);
+      const empty = await executor("remove_contact", {}, channelCtx);
+      expect(empty.content).toMatch(/^error:/);
+      expect(calls).toEqual([]);
+      const ok = await executor(
+        "remove_contact",
+        { target: "rocky-ridge" },
+        channelCtx,
+      );
+      expect(ok.content).toContain('removed "rocky-ridge"');
+      expect(ok.content).toContain("pubkey=fffffff1");
+      expect(calls).toEqual([
+        { method: "removeContact", args: { target: "rocky-ridge" } },
+      ]);
+    });
+
+    it("share_contact: requires target; dispatches and summarizes", async () => {
+      const { mcp, calls } = recordingContactMcp();
+      const { executor } = makeExec(mcp);
+      const ok = await executor(
+        "share_contact",
+        { target: "rocky-ridge" },
+        channelCtx,
+      );
+      expect(ok.content).toContain('shared "rocky-ridge"');
+      expect(calls).toEqual([
+        { method: "shareContact", args: { target: "rocky-ridge" } },
+      ]);
+    });
+
+    it("reset_path: requires target; dispatches and summarizes", async () => {
+      const { mcp, calls } = recordingContactMcp();
+      const { executor } = makeExec(mcp);
+      const ok = await executor(
+        "reset_path",
+        { target: "rocky-ridge" },
+        channelCtx,
+      );
+      expect(ok.content).toContain('cleared cached path to "rocky-ridge"');
+      expect(calls).toEqual([
+        { method: "resetContactPath", args: { target: "rocky-ridge" } },
+      ]);
+    });
+  });
+
   describe("get_node_status surfacing of meshcore-mcp 0.1.6+ home fields", () => {
     // The 0.1.6 read-tier "what hardware am I on?" answer lives on
     // `NodeHealth`, not on the admin command surface. These tests pin
