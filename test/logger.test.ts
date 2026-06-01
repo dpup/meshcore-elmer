@@ -40,25 +40,25 @@ function makeLogger(
 }
 
 describe("createLogger — text mode", () => {
-  it("info: ISO timestamp + source + message", () => {
+  it("info: ISO timestamp + `info:` prefix + message", () => {
     const { logger, lines } = makeLogger("text");
     logger.info("bridge running");
-    expect(lines).toEqual([`${FIXED_ISO} meshcore-elmer: bridge running`]);
+    expect(lines).toEqual([`${FIXED_ISO} info: bridge running`]);
   });
 
-  it("warn: prefixes WARNING after the source label", () => {
+  it("warn: `warn:` prefix instead of mid-line WARNING marker", () => {
     const { logger, lines } = makeLogger("text");
     logger.warn("admin channel secret mismatch on slot #7");
     expect(lines).toEqual([
-      `${FIXED_ISO} meshcore-elmer: WARNING admin channel secret mismatch on slot #7`,
+      `${FIXED_ISO} warn: admin channel secret mismatch on slot #7`,
     ]);
   });
 
-  it("error: prefixes ERROR and appends ': <detail>' when cause is supplied", () => {
+  it("error: `error:` prefix and appends ': <detail>' when cause is supplied", () => {
     const { logger, lines } = makeLogger("text");
     logger.error("supervisor turn error", new Error("network down"));
     expect(lines).toEqual([
-      `${FIXED_ISO} meshcore-elmer: ERROR supervisor turn error: network down`,
+      `${FIXED_ISO} error: supervisor turn error: network down`,
     ]);
   });
 
@@ -66,11 +66,11 @@ describe("createLogger — text mode", () => {
     const { logger, lines } = makeLogger("text");
     logger.error("bridge error (turn or ingestion)");
     expect(lines).toEqual([
-      `${FIXED_ISO} meshcore-elmer: ERROR bridge error (turn or ingestion)`,
+      `${FIXED_ISO} error: bridge error (turn or ingestion)`,
     ]);
   });
 
-  it("event: name + key=value pairs; `outcome` moves to a → postfix", () => {
+  it("event: `<name>:` prefix + key=value pairs; `outcome` moves to a → postfix", () => {
     const { logger, lines } = makeLogger("text");
     logger.event("window", {
       thread: "channel:0",
@@ -78,7 +78,7 @@ describe("createLogger — text mode", () => {
       outcome: "turn",
     });
     expect(lines).toEqual([
-      `${FIXED_ISO} meshcore-elmer: window thread=channel:0 events=1 → turn`,
+      `${FIXED_ISO} window: thread=channel:0 events=1 → turn`,
     ]);
   });
 
@@ -93,7 +93,7 @@ describe("createLogger — text mode", () => {
     logger.event("window", fields);
     expect(lines[0]).not.toContain("priority");
     expect(lines[0]).toBe(
-      `${FIXED_ISO} meshcore-elmer: window thread=channel:5 events=3 → turn`,
+      `${FIXED_ISO} window: thread=channel:5 events=3 → turn`,
     );
   });
 
@@ -115,7 +115,7 @@ describe("createLogger — text mode", () => {
     expect(lines[0]).toContain('text=""');
   });
 
-  it("audit: prefixes with the meshcore-elmer-audit source channel", () => {
+  it("audit: `audit:` prefix in text mode (JSON `source` channel is JSON-only)", () => {
     const { logger, lines } = makeLogger("text");
     logger.audit({
       command: "reboot",
@@ -123,7 +123,7 @@ describe("createLogger — text mode", () => {
       outcome: "executed",
     });
     expect(lines).toEqual([
-      `${FIXED_ISO} meshcore-elmer-audit: ` +
+      `${FIXED_ISO} audit: ` +
         `{"command":"reboot","tier":"destructive","outcome":"executed"}`,
     ]);
   });
@@ -249,17 +249,30 @@ describe("createLogger — clock + source overrides", () => {
     expect(b.ts).toBe(new Date(5_000).toISOString());
   });
 
-  it("honors a custom `source` for the runtime channel (audit channel is fixed)", () => {
-    const { lines, sink } = makeRecorder();
-    const logger = createLogger({
+  it("custom `source` shows in JSON mode but not in text mode (text uses level/event/audit prefixes)", () => {
+    const { lines: textLines, sink: textSink } = makeRecorder();
+    const text = createLogger({
       format: "text",
-      sink,
+      sink: textSink,
       clock: { now: () => FIXED_NOW },
       source: "elmer-staging",
     });
-    logger.info("hi");
-    logger.audit({ k: "v" });
-    expect(lines[0]).toContain("elmer-staging: hi");
-    expect(lines[1]).toContain("meshcore-elmer-audit:");
+    text.info("hi");
+    text.audit({ k: "v" });
+    // Text mode drops the source label entirely — it is JSON-only.
+    expect(textLines[0]).toBe(`${FIXED_ISO} info: hi`);
+    expect(textLines[1]).toBe(`${FIXED_ISO} audit: {"k":"v"}`);
+
+    const { lines: jsonLines, sink: jsonSink } = makeRecorder();
+    const json = createLogger({
+      format: "json",
+      sink: jsonSink,
+      clock: { now: () => FIXED_NOW },
+      source: "elmer-staging",
+    });
+    json.info("hi");
+    expect(JSON.parse(jsonLines[0] ?? "")).toMatchObject({
+      source: "elmer-staging",
+    });
   });
 });

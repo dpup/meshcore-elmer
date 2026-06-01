@@ -23,14 +23,22 @@
  *
  * ### Format
  *
- * Text mode (default; human scanning):
+ * Text mode (default; human scanning) — the **prefix names the
+ * record's topic** rather than the process. Events use their event
+ * name (`window`, `tool`, `turn`, `ambient`, `inbound`, …); free-form
+ * messages use the level (`info`, `warn`, `error`); audit uses
+ * `audit`. The `meshcore-elmer:` source prefix from the prior format
+ * is dropped — only one process emits on this stderr channel, and
+ * the event name is more useful when scanning historical logs:
  *
- *     2026-06-01T15:24:00.123Z meshcore-elmer: bridge running
- *     2026-06-01T15:24:00.456Z meshcore-elmer: window thread=channel:0 events=1 → turn
- *     2026-06-01T15:24:00.789Z meshcore-elmer: WARNING admin channel secret mismatch
- *     2026-06-01T15:24:01.000Z meshcore-elmer-audit: {"command":"reboot",…}
+ *     2026-06-01T15:24:00.123Z info: bridge running
+ *     2026-06-01T15:24:00.456Z window: thread=channel:0 events=1 → turn
+ *     2026-06-01T15:24:00.789Z warn: admin channel secret mismatch
+ *     2026-06-01T15:24:01.000Z error: supervisor turn error: network down
+ *     2026-06-01T15:24:01.500Z audit: {"command":"reboot",…}
  *
- * JSON mode (one record per line; downstream-parseable):
+ * JSON mode (one record per line; downstream-parseable) — the
+ * `source` envelope stays, since aggregators filter on it:
  *
  *     {"ts":"2026-06-01T15:24:00.123Z","source":"meshcore-elmer","level":"info","msg":"bridge running"}
  *     {"ts":"…","source":"meshcore-elmer","level":"info","event":"window","thread":"channel:0","events":1,"outcome":"turn"}
@@ -40,9 +48,7 @@
  * Audit records merge into the JSON envelope (the record's fields are
  * top-level keys, not nested under `record`) so a downstream consumer
  * filters on `source === "meshcore-elmer-audit"` and reads the fields
- * directly — same shape it would synthesize from the prior
- * `meshcore-elmer-audit: {…}` line, just with the `ts` + `source` +
- * `level` envelope around it.
+ * directly.
  *
  * ### Why a thin abstraction, not a third-party logger
  *
@@ -165,14 +171,12 @@ export function createLogger(inputs: CreateLoggerInputs): Logger {
       sink(JSON.stringify(obj));
       return;
     }
-    const prefix =
-      level === "error"
-        ? "ERROR "
-        : level === "warn"
-          ? "WARNING "
-          : "";
+    // Text mode: prefix is the level (`info` / `warn` / `error`) so a
+    // tail-mode scanner sees the severity at column 1 after the
+    // timestamp, no need to look for an uppercase WARNING/ERROR mid-
+    // line. The process-source label lives in JSON mode only.
     const detail = err !== undefined ? `: ${errToString(err)}` : "";
-    sink(`${ts()} ${source}: ${prefix}${msg}${detail}`);
+    sink(`${ts()} ${level}: ${msg}${detail}`);
   };
 
   return {
@@ -202,7 +206,10 @@ export function createLogger(inputs: CreateLoggerInputs): Logger {
         sink(JSON.stringify(obj));
         return;
       }
-      sink(`${ts()} ${source}: ${renderEventText(name, fields)}`);
+      // Text mode: the event name is the topic prefix (`window:
+      // thread=…`), not the process source. Reads more naturally and
+      // makes "what kind of record is this" visible at column 1.
+      sink(`${ts()} ${renderEventText(name, fields)}`);
     },
     audit(record) {
       if (format === "json") {
@@ -216,7 +223,9 @@ export function createLogger(inputs: CreateLoggerInputs): Logger {
         );
         return;
       }
-      sink(`${ts()} ${AUDIT_SOURCE}: ${JSON.stringify(record)}`);
+      // Text mode: `audit:` prefix (level-style) rather than the JSON
+      // `source` channel name. The audit content is still JSON.
+      sink(`${ts()} audit: ${JSON.stringify(record)}`);
     },
   };
 }
@@ -229,7 +238,8 @@ export function createLogger(inputs: CreateLoggerInputs): Logger {
  * through a tokenizer.
  */
 function renderEventText(name: string, fields: LogFields | undefined): string {
-  if (fields === undefined) return name;
+  const prefix = `${name}:`;
+  if (fields === undefined) return prefix;
   let outcome: string | undefined;
   const pairs: string[] = [];
   for (const [k, v] of Object.entries(fields)) {
@@ -241,7 +251,7 @@ function renderEventText(name: string, fields: LogFields | undefined): string {
     pairs.push(`${k}=${renderValue(v)}`);
   }
   const body =
-    pairs.length === 0 ? name : `${name} ${pairs.join(" ")}`;
+    pairs.length === 0 ? prefix : `${prefix} ${pairs.join(" ")}`;
   return outcome === undefined ? body : `${body} → ${outcome}`;
 }
 
