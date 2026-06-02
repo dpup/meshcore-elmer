@@ -70,37 +70,43 @@ internals. That is the centre of gravity (`test/helpers/sim-server.ts` +
 
 ```
 src/
-  index.ts               entrypoint: loadConfig → bootstrap → bridge.start; SIGTERM/SIGINT teardown
-  config.ts              env → validated ElmerConfig; legible ConfigError, fail-fast
-  state.ts               .elmer-state.json reader/writer for bootstrap ids
-  logger.ts              structured logger (text + json modes) + .audit envelope
-  bridge.ts              inbound/outbound orchestration (M4)
+  index.ts                 entrypoint: loadConfig → bootstrap → bridge.start; SIGTERM/SIGINT teardown
+  config.ts                env → validated ElmerConfig; legible ConfigError, fail-fast
+  state.ts                 .elmer-state.json reader/writer for bootstrap ids
+  logger.ts                structured logger (text + json modes) + .audit envelope
+  bridge.ts                inbound/outbound orchestration (M4)
+  supervisor.ts            in-process scheduled-check driver feeding autonomous turns (M6)
+  confirm.ts               Confirmer / PreviewBuilder / LoggingPermissiveConfirmer seams (M7 → composed by M8)
   meshcore/
-    mcp-client.ts        transport-injected MCP client of meshcore-mcp (subprocess | in-process)
-    filter.ts            relevance filter — fixed rules, no LLM (M1)
-    eventlog.ts          rolling TrafficEvent log with provenance (M1)
-    coalescer.ts         per-thread debounce/coalescing + refractory + prefilter (M5)
+    mcp-client.ts          transport-injected MCP client of meshcore-mcp (subprocess | in-process)
+    filter.ts              relevance filter — fixed rules, no LLM (M1)
+    eventlog.ts            rolling TrafficEvent log with provenance (M1)
+    ingestion.ts           live-traffic subscription → filter → eventlog → trigger (M1)
+    coalescer.ts           per-thread debounce/coalescing + refractory + prefilter + passive buffer (M5)
   agent/
-    bootstrap.ts         ensureAgent / ensureEnvironment / ensureSession / ensureMemoryStore (M2)
-    session.ts           AgentSession seam (TurnContext, TurnResult, ToolExecutor)
-    managed-session.ts   ManagedAgentSession — production AgentSession over Anthropic SDK
-    tools.ts             10-tool surface + HOME_ADMIN_ACTIONS registry (M3)
-    tool-executors.ts    per-tool execution behavior (the bridge handlers)
-    tool-summaries.ts    structured-result summarizers for the agent
-    memory.ts            memory-store wiring (M2 extension)
-    prompt.ts            shipped system prompt
-  admin/                 admin-channel gate + per-node policy + tier classification (M8)
-    index.ts             withAdminAuthz; HOME_ADMIN_ACTIONS dispatch; structural guards
-    authz.ts             resolveTurnAuthority — admin-channel + operator-DM authority paths
-    policy.ts            AdminPolicy.required(node, tier) → required authority
-    confirm.ts           confirmation flow (M7)
-    audit.ts             AdminAuditRecord redaction + sink envelope
+    bootstrap.ts           ensureAgent / ensureEnvironment / ensureSession / ensureMemoryStore (M2)
+    session.ts             AgentSession seam (TurnContext, TurnResult, ToolExecutor, CustomToolDef)
+    managed-session.ts     ManagedAgentSession — production AgentSession over Anthropic SDK
+    tools.ts               10-tool surface + HOME_ADMIN_ACTIONS registry + executor (M3)
+    admin-catalogue.ts     human-readable home / remote admin catalogues for the system prompt
+    prompt.ts              shipped system prompt
+  admin/                   admin-channel + operator-DM gate; per-node policy; tier classification (M8)
+    index.ts               withAdminAuthz; HOME_ADMIN_ACTIONS dispatch; structural guards
+    authz.ts               resolveTurnAuthority — admin-channel + operator-DM authority paths
+    policy.ts              AdminPolicy.required(node, tier) → required authority
+    commands.ts            typed helper over meshcore-mcp's ADMIN_COMMANDS — tier lookup
+    audit.ts               AdminAuditRecord redaction + sink envelope
 scripts/
-  supervisor.ts          watch-mode wrapper: child process + touchfile bounce + log rotation
+  supervisor.ts            watch-mode wrapper: child process + touchfile bounce + log rotation
 test/
-  helpers/sim-server.ts  sim world → MeshCoreClient → createServer → InMemoryTransport (the harness)
-  helpers/fake-session.ts scripted AgentSession for deterministic policy tests (M2)
+  helpers/sim-server.ts    sim world → MeshCoreClient → createServer → InMemoryTransport (the harness)
+  helpers/fake-session.ts  scripted AgentSession for deterministic policy tests (M2)
 ```
+
+Two `supervisor.ts` files — distinct: `src/supervisor.ts` is the **in-process
+scheduled-check driver** (PRD §4.2 — fires the agent on a 15-min cadence);
+`scripts/supervisor.ts` is the **watch-mode wrapper** (parent process around
+`bun src/index.ts` with restart-on-crash and a touchfile bounce contract).
 
 ## Tool surface
 
@@ -153,7 +159,7 @@ thing.
 
 1. Add a name to `TOOL_NAMES` in `src/agent/tools.ts`.
 2. Add a `CustomToolDef` to the registry returned by `createTools(...)`.
-3. Add an executor branch in `src/agent/tool-executors.ts::executeTool`.
+3. Add an executor branch in the closure `createTools(...)` returns from `src/agent/tools.ts` (the `executor` callback's `switch (name)`).
 
 If the tool is state-changing, wrap the executor with `withAdminAuthz` and
 add it to `GATED_TOOL_HANDLERS` in `src/admin/index.ts`.
