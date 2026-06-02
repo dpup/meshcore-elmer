@@ -90,12 +90,19 @@ const HEARTBEAT_MS = 5_000;
 /** How long we wait for the child to drain after SIGTERM before SIGKILL. */
 const SHUTDOWN_GRACE_MS = 10_000;
 
-/** The four IDs that need to be unset on a `fresh` restart. */
+/**
+ * The IDs that get unset on a `fresh` restart. Mirrors the
+ * `dev:fresh` script in package.json: agent + environment + session.
+ * Notably **does NOT** include `ELMER_MEMORY_STORE_ID` — the memory
+ * store survives a fresh re-mint by design (PRD §10: "the agent's
+ * memory of the network persists across re-mints"). An operator
+ * who actually wants to wipe memory clears the env var (or the
+ * state file's memoryStoreId field) explicitly + restarts.
+ */
 const FRESH_ENV_UNSETS = [
   "ELMER_AGENT_ID",
   "ELMER_ENVIRONMENT_ID",
   "ELMER_SESSION_ID",
-  "ELMER_MEMORY_STORE_ID",
 ] as const;
 
 // ---------------------------------------------------------------------------
