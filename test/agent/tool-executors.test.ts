@@ -110,6 +110,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       mcp: unreachableMcp(),
       eventLog: new EventLog(new FakeClock()),
       recordOutcome: () => undefined,
+      homeNodeName: "test-home",
     });
 
     // Must resolve to a ToolResult — never throw across the boundary.
@@ -136,10 +137,11 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       mcp: unreachableMcp(),
       eventLog,
       recordOutcome: () => undefined,
+      homeNodeName: "test-home",
     });
 
     // No `since` → summary covers every retained event.
-    const all = await executor("get_recent_activity", {}, channelCtx);
+    const all = await executor("recent_activity", {}, channelCtx);
     expect(all.content).toContain("events=3");
     expect(all.content).toContain("evt-1");
     expect(all.content).toContain("evt-2");
@@ -151,7 +153,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
     // "1s" cutoff is 9_000; both `evt-1` (9_000) and later events qualify.
     // `2s` cutoff is 8_000; same. A tiny `100ms` window covers only evt-3.
     const narrow = await executor(
-      "get_recent_activity",
+      "recent_activity",
       { since: "1s" },
       channelCtx,
     );
@@ -159,7 +161,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
 
     // An ISO timestamp greater than every event's `at` returns "no recent activity".
     const future = await executor(
-      "get_recent_activity",
+      "recent_activity",
       { since: new Date(99_999_999_999).toISOString() },
       channelCtx,
     );
@@ -171,10 +173,11 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       mcp: unreachableMcp(),
       eventLog: new EventLog(new FakeClock()),
       recordOutcome: () => undefined,
+      homeNodeName: "test-home",
     });
 
     const bad = await executor(
-      "get_recent_activity",
+      "recent_activity",
       { since: "not-a-duration-or-iso" },
       channelCtx,
     );
@@ -187,6 +190,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       mcp: unreachableMcp(),
       eventLog: new EventLog(new FakeClock()),
       recordOutcome: () => undefined,
+      homeNodeName: "test-home",
     });
 
     // Missing both fields.
@@ -227,19 +231,20 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       mcp: unreachableMcp(),
       eventLog: new EventLog(new FakeClock()),
       recordOutcome: () => undefined,
+      homeNodeName: "test-home",
     });
 
     const noNode = await executor(
-      "admin_command",
+      "remote_admin",
       { command: "reboot" },
       channelCtx,
     );
     expect(noNode.content).toMatch(/^error:/i);
-    expect(noNode.content).toContain("target_node");
+    expect(noNode.content).toContain("node");
 
     const noCommand = await executor(
-      "admin_command",
-      { target_node: "home" },
+      "remote_admin",
+      { node: "home" },
       channelCtx,
     );
     expect(noCommand.content).toMatch(/^error:/i);
@@ -251,11 +256,12 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       mcp: unreachableMcp(),
       eventLog: new EventLog(new FakeClock()),
       recordOutcome: () => undefined,
+      homeNodeName: "test-home",
     });
 
-    const empty = await executor("get_telemetry", {}, channelCtx);
+    const empty = await executor("remote_status", {}, channelCtx);
     expect(empty.content).toMatch(/^error:/i);
-    expect(empty.content).toContain("contact");
+    expect(empty.content).toContain("node");
   });
 
   it("report_outcome rejects bad input and never reaches the recorder on failure", async () => {
@@ -266,6 +272,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       recordOutcome: (o) => {
         recorded.push(o);
       },
+      homeNodeName: "test-home",
     });
 
     const badDecision = await executor(
@@ -358,16 +365,17 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         mcp,
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
       return { executor };
     }
 
-    it("export_contact: forwards optional target; returns name + pubkey + advert hex", async () => {
+    it("export-contact: forwards optional target; returns name + pubkey + advert hex", async () => {
       const { mcp, calls } = recordingContactMcp();
       const { executor } = makeExec(mcp);
       const r = await executor(
-        "export_contact",
-        { target: "alice" },
+        "home_admin",
+        { action: "export-contact", params: { target: "alice" } },
         channelCtx,
       );
       expect(r.content).toContain('exported "alice"');
@@ -379,30 +387,38 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       ]);
     });
 
-    it("export_contact: omitted target → home node", async () => {
+    it("export-contact: omitted target → home node", async () => {
       const { mcp, calls } = recordingContactMcp();
       const { executor } = makeExec(mcp);
-      const r = await executor("export_contact", {}, channelCtx);
+      const r = await executor(
+        "home_admin",
+        { action: "export-contact" },
+        channelCtx,
+      );
       expect(r.content).toContain('exported "home"');
       expect(calls).toEqual([
         { method: "exportContact", args: { target: undefined } },
       ]);
     });
 
-    it("import_contact: validates even-length hex; forwards to MCP", async () => {
+    it("import-contact: validates even-length hex; forwards to MCP", async () => {
       const { mcp, calls } = recordingContactMcp();
       const { executor } = makeExec(mcp);
 
       // Missing advertHex.
-      const missing = await executor("import_contact", {}, channelCtx);
+      const missing = await executor(
+        "home_admin",
+        { action: "import-contact", params: {} },
+        channelCtx,
+      );
       expect(missing.content).toMatch(/^error:/);
       expect(missing.content).toContain("advertHex");
       expect(calls).toEqual([]);
 
       // Odd-length hex.
       const odd = await executor(
-        "import_contact",
-        { advertHex: "abc" },
+        "home_admin",
+        { action: "import-contact", params: { advertHex: "abc" } },
         channelCtx,
       );
       expect(odd.content).toMatch(/^error:/);
@@ -411,16 +427,16 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
 
       // Non-hex chars.
       const notHex = await executor(
-        "import_contact",
-        { advertHex: "xyzz" },
+        "home_admin",
+        { action: "import-contact", params: { advertHex: "xyzz" } },
         channelCtx,
       );
       expect(notHex.content).toMatch(/^error:/);
 
       // Valid call.
       const ok = await executor(
-        "import_contact",
-        { advertHex: "deadbeef" },
+        "home_admin",
+        { action: "import-contact", params: { advertHex: "deadbeef" } },
         channelCtx,
       );
       expect(ok.content).toContain("imported contact from 4 advert bytes");
@@ -429,15 +445,19 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       ]);
     });
 
-    it("remove_contact: requires target; dispatches and summarizes", async () => {
+    it("remove-contact: requires target; dispatches and summarizes", async () => {
       const { mcp, calls } = recordingContactMcp();
       const { executor } = makeExec(mcp);
-      const empty = await executor("remove_contact", {}, channelCtx);
+      const empty = await executor(
+        "home_admin",
+        { action: "remove-contact", params: {} },
+        channelCtx,
+      );
       expect(empty.content).toMatch(/^error:/);
       expect(calls).toEqual([]);
       const ok = await executor(
-        "remove_contact",
-        { target: "rocky-ridge" },
+        "home_admin",
+        { action: "remove-contact", params: { target: "rocky-ridge" } },
         channelCtx,
       );
       expect(ok.content).toContain('removed "rocky-ridge"');
@@ -447,12 +467,12 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       ]);
     });
 
-    it("share_contact: requires target; dispatches and summarizes", async () => {
+    it("share-contact: requires target; dispatches and summarizes", async () => {
       const { mcp, calls } = recordingContactMcp();
       const { executor } = makeExec(mcp);
       const ok = await executor(
-        "share_contact",
-        { target: "rocky-ridge" },
+        "home_admin",
+        { action: "share-contact", params: { target: "rocky-ridge" } },
         channelCtx,
       );
       expect(ok.content).toContain('shared "rocky-ridge"');
@@ -461,12 +481,12 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       ]);
     });
 
-    it("reset_path: requires target; dispatches and summarizes", async () => {
+    it("reset-path: requires target; dispatches and summarizes", async () => {
       const { mcp, calls } = recordingContactMcp();
       const { executor } = makeExec(mcp);
       const ok = await executor(
-        "reset_path",
-        { target: "rocky-ridge" },
+        "home_admin",
+        { action: "reset-path", params: { target: "rocky-ridge" } },
         channelCtx,
       );
       expect(ok.content).toContain('cleared cached path to "rocky-ridge"');
@@ -506,8 +526,9 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         ),
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
-      const r = await executor("get_node_status", {}, channelCtx);
+      const r = await executor("home_status", {}, channelCtx);
       expect(r.content).toContain('firmware="Heltec V3"');
       expect(r.content).toContain('build="19 Feb 2025"');
       expect(r.content).toContain("proto=1");
@@ -529,8 +550,9 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         ),
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
-      const r = await executor("get_node_status", {}, channelCtx);
+      const r = await executor("home_status", {}, channelCtx);
       expect(r.content).toContain("radio=915MHz/BW250kHz/SF11/CR4_5/14dBm(max=22)");
     });
 
@@ -541,8 +563,9 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         ),
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
-      const r = await executor("get_node_status", {}, channelCtx);
+      const r = await executor("home_status", {}, channelCtx);
       expect(r.content).toContain("location=37.50,-122.26");
     });
 
@@ -556,8 +579,9 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         ),
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
-      const r = await executor("get_node_status", {}, channelCtx);
+      const r = await executor("home_status", {}, channelCtx);
       expect(r.content).toContain("auto_add_contacts=true");
       expect(r.content).toContain("device_time_ms=1780000000000");
     });
@@ -577,8 +601,9 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         ),
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
-      const r = await executor("get_node_status", {}, channelCtx);
+      const r = await executor("home_status", {}, channelCtx);
       expect(r.content).toContain(
         "stats=[rx=1234,tx=567,noise=-110,last_rssi=-85,last_snr=7]",
       );
@@ -592,8 +617,9 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         mcp: mcpWithHealth(baseHomeHealth()),
         eventLog: new EventLog(new FakeClock()),
         recordOutcome: () => undefined,
+        homeNodeName: "test-home",
       });
-      const r = await executor("get_node_status", {}, channelCtx);
+      const r = await executor("home_status", {}, channelCtx);
       expect(r.content).toContain("kind=home");
       expect(r.content).toContain("node=rocky-ridge");
       expect(r.content).toContain("reachable=true");
@@ -615,6 +641,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
           recorded.push(o);
         },
         turnHadSuccessfulSend: () => false,
+        homeNodeName: "test-home",
       });
 
       const result = await executor(
@@ -648,6 +675,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
           recorded.push(o);
         },
         turnHadSuccessfulSend: () => true,
+        homeNodeName: "test-home",
       });
 
       const result = await executor(
@@ -674,6 +702,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
           recorded.push(o);
         },
         turnHadSuccessfulSend: () => false,
+        homeNodeName: "test-home",
       });
 
       const result = await executor(
@@ -696,6 +725,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
           recorded.push(o);
         },
         turnHadSuccessfulSend: () => false,
+        homeNodeName: "test-home",
       });
 
       const result = await executor(
@@ -720,6 +750,7 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
         recordOutcome: (o) => {
           recorded.push(o);
         },
+        homeNodeName: "test-home",
       });
 
       const result = await executor(

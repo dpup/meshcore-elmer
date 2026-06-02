@@ -149,7 +149,7 @@ describe("withAdminAuthz — non-admin tools pass through", () => {
     const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
 
     const r1 = await wrap("send_mesh_message", { target: "alice", text: "hi" }, CTX_DM);
-    const r2 = await wrap("get_node_status", {}, CTX_AUTONOMOUS);
+    const r2 = await wrap("home_status", {}, CTX_AUTONOMOUS);
     const r3 = await wrap(
       "report_outcome",
       { decision: "ignore", reason: "no need" },
@@ -178,8 +178,8 @@ describe("withAdminAuthz — allow (PRD §8.4 step 5)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_ADMIN_CHANNEL,
     );
 
@@ -206,8 +206,8 @@ describe("withAdminAuthz — allow (PRD §8.4 step 5)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "advert" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "advert" },
       CTX_AUTONOMOUS,
     );
     expect(result.content).toBe("ok");
@@ -238,14 +238,14 @@ describe("withAdminAuthz — confirm-approved (PRD §4.3 / §8.6 operator+confir
     );
 
     const input = {
-      target_node: "rocky-ridge",
+      node: "rocky-ridge",
       command: "set-radio",
       params: { freqMhz: 868.1, bwKhz: 125, sf: 7, cr: 5 },
     };
-    const result = await wrap("admin_command", input, CTX_ADMIN_CHANNEL);
+    const result = await wrap("remote_admin", input, CTX_ADMIN_CHANNEL);
 
     expect(requests).toHaveLength(1);
-    expect(requests[0]?.toolName).toBe("admin_command");
+    expect(requests[0]?.toolName).toBe("remote_admin");
     // Preview is the ADMIN_COMMANDS[command].preview(...) output — sanity check.
     expect(requests[0]?.preview).toContain("rocky-ridge");
     expect(requests[0]?.preview).toMatch(/868\.1|set/i);
@@ -274,16 +274,16 @@ describe("withAdminAuthz — confirm-denied", () => {
     );
 
     const result = await wrap(
-      "admin_command",
+      "remote_admin",
       {
-        target_node: "rocky-ridge",
+        node: "rocky-ridge",
         command: "set-radio",
         params: { freqMhz: 868.1, bwKhz: 125, sf: 7, cr: 5 },
       },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("operator declined");
     expect(requests).toHaveLength(1);
     expect(calls).toHaveLength(0);
@@ -308,16 +308,16 @@ describe("withAdminAuthz — confirm-denied", () => {
     );
 
     const result = await wrap(
-      "admin_command",
+      "remote_admin",
       {
-        target_node: "rocky-ridge",
+        node: "rocky-ridge",
         command: "set-radio",
         params: { freqMhz: 868.1, bwKhz: 125, sf: 7, cr: 5 },
       },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("confirmer boom");
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
@@ -339,16 +339,16 @@ describe("withAdminAuthz — confirm-denied", () => {
     );
 
     const result = await wrap(
-      "admin_command",
+      "remote_admin",
       {
-        target_node: "rocky-ridge",
+        node: "rocky-ridge",
         command: "set-radio",
         params: { freqMhz: 868.1, bwKhz: 125, sf: 7, cr: 5 },
       },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(requests).toHaveLength(0); // confirmer not asked
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
@@ -373,12 +373,12 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_DM,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
@@ -398,12 +398,12 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_PUBLIC_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(calls).toHaveLength(0);
     expect(audit[0]?.decision).toBe("rejected");
   });
@@ -422,11 +422,11 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
       decryptVerified: false,
     };
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       ctx,
     );
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
       turnAuthority: undefined,
@@ -443,16 +443,16 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
+      "remote_admin",
       {
-        target_node: "rocky-ridge",
+        node: "rocky-ridge",
         command: "set-admin-password",
         params: { password: "supersecret" },
       },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
@@ -476,8 +476,8 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "unknown-node", command: "reboot" },
+      "remote_admin",
+      { node: "unknown-node", command: "reboot" },
       CTX_ADMIN_CHANNEL,
     );
 
@@ -499,16 +499,16 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
 
     const result = await wrap(
-      "admin_command",
+      "remote_admin",
       {
-        target_node: "unknown-node",
+        node: "unknown-node",
         command: "set-admin-password",
         params: { password: "supersecret" },
       },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
@@ -527,12 +527,12 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "self-destruct" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "self-destruct" },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(result.content).toContain("unknown admin command");
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
@@ -565,12 +565,12 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
       );
 
       const result = await wrap(
-        "admin_command",
-        { target_node: "rocky-ridge", command },
+        "remote_admin",
+        { node: "rocky-ridge", command },
         CTX_ADMIN_CHANNEL,
       );
 
-      expect(result.content).toMatch(/^error: admin_command rejected:/);
+      expect(result.content).toMatch(/^error: remote_admin rejected:/);
       expect(result.content).toContain("unknown admin command");
       expect(calls).toHaveLength(0);
       expect(audit[0]).toMatchObject({
@@ -592,12 +592,12 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_AUTONOMOUS,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
@@ -615,7 +615,7 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
+      "remote_admin",
       { command: "reboot" },
       CTX_ADMIN_CHANNEL,
     );
@@ -636,12 +636,12 @@ describe("withAdminAuthz — reject (PRD §8.3 Layer 2)", () => {
     );
 
     const result = await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_ADMIN_CHANNEL,
     );
 
-    expect(result.content).toMatch(/^error: admin_command rejected:/);
+    expect(result.content).toMatch(/^error: remote_admin rejected:/);
     expect(calls).toHaveLength(0);
     expect(audit[0]).toMatchObject({
       decision: "rejected",
@@ -663,8 +663,8 @@ describe("withAdminAuthz — audit record trigger context", () => {
       inner,
     );
     await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_ADMIN_CHANNEL,
     );
     expect(audit[0]?.trigger).toEqual({
@@ -682,8 +682,8 @@ describe("withAdminAuthz — audit record trigger context", () => {
       inner,
     );
     await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "reboot" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "reboot" },
       CTX_DM,
     );
     expect(audit[0]?.trigger).toEqual({
@@ -701,8 +701,8 @@ describe("withAdminAuthz — audit record trigger context", () => {
       inner,
     );
     await wrap(
-      "admin_command",
-      { target_node: "rocky-ridge", command: "advert" },
+      "remote_admin",
+      { node: "rocky-ridge", command: "advert" },
       CTX_AUTONOMOUS,
     );
     expect(audit[0]?.trigger).toEqual({ kind: "autonomous" });
@@ -716,29 +716,20 @@ describe("withAdminAuthz — audit record trigger context", () => {
 // authority requirement.
 // ---------------------------------------------------------------------------
 
-describe("withAdminAuthz — contact-management tools", () => {
-  it("export_contact passes through (read-only, not in GATED_TOOL_HANDLERS)", async () => {
-    const { executor: inner, calls } = recordingExecutor("exported");
-    const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
-    const r = await wrap("export_contact", { target: "alice" }, CTX_DM);
-    expect(r.content).toBe("exported");
-    expect(calls).toHaveLength(1);
-    expect(audit).toEqual([]); // no admin audit for ungated tools
-  });
-
-  it("reset_path: tier=benign → autonomous turn allowed; audited", async () => {
+describe("withAdminAuthz — contact-management tools (home_admin actions)", () => {
+  it("reset-path: tier=benign → autonomous turn allowed; audited", async () => {
     const { executor: inner, calls } = recordingExecutor("path cleared");
     const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
     const r = await wrap(
-      "reset_path",
-      { target: "rocky-ridge" },
+      "home_admin",
+      { action: "reset-path", params: { target: "rocky-ridge" } },
       CTX_AUTONOMOUS,
     );
     expect(r.content).toBe("path cleared");
     expect(calls).toHaveLength(1);
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
-      command: "reset_path",
+      command: "reset-path",
       tier: "benign",
       targetNode: HOME,
       turnAuthority: "autonomous",
@@ -748,7 +739,7 @@ describe("withAdminAuthz — contact-management tools", () => {
     });
   });
 
-  it("import_contact: tier=config → operator+confirm required; auto-approved confirmer dispatches", async () => {
+  it("import-contact: tier=config → operator+confirm required; auto-approved confirmer dispatches", async () => {
     const { executor: inner, calls } = recordingExecutor("imported");
     const { confirmer, requests } = approvingConfirmer();
     const opKey = "abcdef123456";
@@ -759,8 +750,8 @@ describe("withAdminAuthz — contact-management tools", () => {
       { operatorPubkeys: [opKey] },
     );
     const r = await wrap(
-      "import_contact",
-      { advertHex: "deadbeef" },
+      "home_admin",
+      { action: "import-contact", params: { advertHex: "deadbeef" } },
       { kind: "contact", contactKey: opKey, decryptVerified: true },
     );
     expect(r.content).toBe("imported");
@@ -768,7 +759,7 @@ describe("withAdminAuthz — contact-management tools", () => {
     expect(requests).toHaveLength(1); // operator+confirm fired the confirmer
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
-      command: "import_contact",
+      command: "import-contact",
       tier: "config",
       targetNode: HOME,
       turnAuthority: "operator",
@@ -778,20 +769,20 @@ describe("withAdminAuthz — contact-management tools", () => {
     });
   });
 
-  it("share_contact: tier=config → autonomous turn rejected", async () => {
+  it("share-contact: tier=config → autonomous turn rejected", async () => {
     const { executor: inner, calls } = recordingExecutor();
     const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
     const r = await wrap(
-      "share_contact",
-      { target: "alice" },
+      "home_admin",
+      { action: "share-contact", params: { target: "alice" } },
       CTX_AUTONOMOUS,
     );
     expect(r.content).toMatch(/^error:/);
-    expect(r.content).toContain("share_contact rejected");
+    expect(r.content).toContain("home_admin rejected");
     expect(calls).toHaveLength(0); // inner never reached
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
-      command: "share_contact",
+      command: "share-contact",
       tier: "config",
       targetNode: HOME,
       turnAuthority: "autonomous",
@@ -800,7 +791,7 @@ describe("withAdminAuthz — contact-management tools", () => {
     });
   });
 
-  it("remove_contact: tier=destructive → operator (no confirm); DM operator allowed", async () => {
+  it("remove-contact: tier=destructive → operator (no confirm); DM operator allowed", async () => {
     const { executor: inner, calls } = recordingExecutor("removed");
     const opKey = "abcdef123456";
     const { wrap, audit } = buildWrap(
@@ -810,15 +801,15 @@ describe("withAdminAuthz — contact-management tools", () => {
       { operatorPubkeys: [opKey] },
     );
     const r = await wrap(
-      "remove_contact",
-      { target: "rocky-ridge" },
+      "home_admin",
+      { action: "remove-contact", params: { target: "rocky-ridge" } },
       { kind: "contact", contactKey: opKey, decryptVerified: true },
     );
     expect(r.content).toBe("removed");
     expect(calls).toHaveLength(1);
     expect(audit).toHaveLength(1);
     expect(audit[0]).toMatchObject({
-      command: "remove_contact",
+      command: "remove-contact",
       tier: "destructive",
       targetNode: HOME,
       turnAuthority: "operator",
@@ -828,16 +819,16 @@ describe("withAdminAuthz — contact-management tools", () => {
     });
   });
 
-  it("remove_contact: public-channel turn rejected (no operator authority)", async () => {
+  it("remove-contact: public-channel turn rejected (no operator authority)", async () => {
     const { executor: inner, calls } = recordingExecutor();
     const { wrap, audit } = buildWrap({}, noopConfirmer(), inner);
     const r = await wrap(
-      "remove_contact",
-      { target: "rocky-ridge" },
+      "home_admin",
+      { action: "remove-contact", params: { target: "rocky-ridge" } },
       CTX_PUBLIC_CHANNEL,
     );
     expect(r.content).toMatch(/^error:/);
-    expect(r.content).toContain("remove_contact rejected");
+    expect(r.content).toContain("home_admin rejected");
     expect(calls).toHaveLength(0);
     expect(audit[0]?.decision).toBe("rejected");
   });

@@ -48,7 +48,7 @@ function facadeTools(): CustomToolDef[] {
   const mcp = {} as unknown as MeshcoreMcpClient;
   const eventLog = {} as unknown as EventLog;
   const recordOutcome = (): void => {};
-  return createTools({ mcp, eventLog, recordOutcome }).tools;
+  return createTools({ mcp, eventLog, recordOutcome, homeNodeName: "test-home" }).tools;
 }
 
 /** Top-level keys the Anthropic API accepts on a custom-tool `input_schema`. */
@@ -99,26 +99,19 @@ describe("M3 facade tool schemas — API compatibility (regression)", () => {
     },
   );
 
-  it("ships exactly the seventeen facade tools", () => {
+  it("ships exactly the ten facade tools", () => {
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
-        "admin_command",
-        "export_contact",
-        "forget_node_password",
-        "get_channels",
-        "get_contacts",
-        "get_node_status",
-        "get_recent_activity",
-        "get_telemetry",
-        "import_contact",
-        "join_channel",
-        "join_hashtag_channel",
-        "remove_contact",
-        "report_outcome",
-        "reset_path",
+        "home_status",
+        "home_contacts",
+        "home_channels",
+        "home_admin",
+        "remote_status",
+        "remote_admin",
+        "remote_credential",
         "send_mesh_message",
-        "set_node_password",
-        "share_contact",
+        "recent_activity",
+        "report_outcome",
       ].sort(),
     );
   });

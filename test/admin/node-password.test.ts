@@ -73,6 +73,7 @@ async function wireProductionStack(
     mcp,
     eventLog,
     recordOutcome: () => {},
+    homeNodeName: HOME_NODE,
   });
 
   const audit: AdminAuditRecord[] = [];
@@ -126,8 +127,8 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     };
 
     const result = await wired.guardedExecutor(
-      "set_node_password",
-      { node: REMOTE_NODE, password: PASSWORD },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "set", password: PASSWORD },
       ctx,
     );
     expect(result.content).not.toMatch(/^error:/);
@@ -160,22 +161,22 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     };
 
     const setResult = await wired.guardedExecutor(
-      "set_node_password",
-      { node: REMOTE_NODE, password: PASSWORD },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "set", password: PASSWORD },
       ctx,
     );
     expect(setResult.content).not.toMatch(/^error:/);
 
     const forgetResult = await wired.guardedExecutor(
-      "forget_node_password",
-      { node: REMOTE_NODE },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "forget" },
       ctx,
     );
     expect(forgetResult.content).toMatch(/forgot credential for/);
 
     const forgetAgain = await wired.guardedExecutor(
-      "forget_node_password",
-      { node: REMOTE_NODE },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "forget" },
       ctx,
     );
     expect(forgetAgain.content).toMatch(/no stored credential/);
@@ -195,8 +196,8 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     };
 
     const result = await wired.guardedExecutor(
-      "set_node_password",
-      { node: REMOTE_NODE, password: PASSWORD },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "set", password: PASSWORD },
       ctx,
     );
     expect(result.content).not.toMatch(/^error:/);
@@ -223,11 +224,11 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     };
 
     const result = await wired.guardedExecutor(
-      "set_node_password",
-      { node: REMOTE_NODE, password: PASSWORD },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "set", password: PASSWORD },
       ctx,
     );
-    expect(result.content).toMatch(/^error: set_node_password rejected:/);
+    expect(result.content).toMatch(/^error: remote_credential rejected:/);
 
     expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
@@ -249,8 +250,8 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     };
 
     const result = await wired.guardedExecutor(
-      "set_node_password",
-      { node: REMOTE_NODE, password: PASSWORD },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "set", password: PASSWORD },
       ctx,
     );
     expect(result.content).not.toMatch(/^error:/);
@@ -266,11 +267,11 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
     const ctx: TurnContext = { kind: "autonomous" };
 
     const result = await wired.guardedExecutor(
-      "set_node_password",
-      { node: REMOTE_NODE, password: PASSWORD },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "set", password: PASSWORD },
       ctx,
     );
-    expect(result.content).toMatch(/^error: set_node_password rejected:/);
+    expect(result.content).toMatch(/^error: remote_credential rejected:/);
 
     expect(wired.audit[0]).toMatchObject({
       turnAuthority: "autonomous",
@@ -287,11 +288,11 @@ describe("set_node_password / forget_node_password — PRD §8.4 extended Phase 
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "forget_node_password",
-      { node: REMOTE_NODE },
+      "remote_credential",
+      { node: REMOTE_NODE, action: "forget" },
       ctx,
     );
-    expect(result.content).toMatch(/^error: forget_node_password rejected:/);
+    expect(result.content).toMatch(/^error: remote_credential rejected:/);
     expect(wired.audit[0]).toMatchObject({
       command: "forget_node_password",
       decision: "rejected",

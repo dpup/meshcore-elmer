@@ -94,32 +94,24 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
       recordOutcome: (outcome) => {
         recordedOutcomes.push(outcome);
       },
+      homeNodeName: "test-home",
     });
 
-    // The facade registers exactly the seventeen tools (PRD §7 plus
-    // the operator-DM extension: join_channel + join_hashtag_channel +
-    // set_node_password + forget_node_password, plus the get_channels
-    // read tool, plus the meshcore-mcp 0.1.5+ contact-management
-    // surface: export/import/remove/share/reset_path).
+    // The facade registers exactly the ten tools (PRD §7 plus the
+    // operator-DM extension consolidated into home_admin / remote_admin /
+    // remote_credential after the M8 surface refactor).
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
-        "admin_command",
-        "export_contact",
-        "forget_node_password",
-        "get_channels",
-        "get_contacts",
-        "get_node_status",
-        "get_recent_activity",
-        "get_telemetry",
-        "import_contact",
-        "join_channel",
-        "join_hashtag_channel",
-        "remove_contact",
-        "report_outcome",
-        "reset_path",
+        "home_status",
+        "home_contacts",
+        "home_channels",
+        "home_admin",
+        "remote_status",
+        "remote_admin",
+        "remote_credential",
         "send_mesh_message",
-        "set_node_password",
-        "share_contact",
+        "recent_activity",
+        "report_outcome",
       ].sort(),
     );
 
@@ -131,7 +123,7 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
     const fake = new FakeAgentSession([
       scriptTurn({
         tools: [
-          { name: "get_node_status", input: {} },
+          { name: "home_status", input: {} },
           {
             name: "send_mesh_message",
             input: { target: "alice", text: "node ok" },
@@ -154,7 +146,7 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
     // (1) The executor was invoked for each scripted tool in order, with the
     //     supplied TurnContext threaded into every call.
     expect(fake.calls.map((c) => c.name)).toEqual([
-      "get_node_status",
+      "home_status",
       "send_mesh_message",
       "report_outcome",
     ]);
@@ -240,6 +232,7 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
       mcp,
       eventLog: new EventLog(harness.clock),
       recordOutcome: () => {},
+      homeNodeName: "test-home",
     });
 
     const slots = await mcp.getChannels();
@@ -248,7 +241,7 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
     const ctx: import("../../src/agent/session.js").TurnContext = {
       kind: "autonomous",
     };
-    const result = await executor("get_channels", {}, ctx);
+    const result = await executor("home_channels", {}, ctx);
     expect(result.content).not.toMatch(/^error:/);
     expect(result.content).toContain("index=0");
     expect(result.content).toContain('"general"');
@@ -282,6 +275,7 @@ describe("createTools — end-to-end through FakeAgentSession over the sim (M3)"
       eventLog: new EventLog(harness.clock),
       recordOutcome: () => {},
       messageMaxChars: 30,
+      homeNodeName: "test-home",
     });
 
     // The tool description names the configured cap so the agent sees it

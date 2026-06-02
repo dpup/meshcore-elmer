@@ -71,8 +71,8 @@ describe("defaultClassifier", () => {
   it("gates `destructive`-tier home admin (reboot)", () => {
     expect(
       classifier(
-        "admin_command",
-        { target_node: HOME, command: "reboot" },
+        "remote_admin",
+        { node: HOME, command: "reboot" },
         CTX_CONTACT,
       ),
     ).toBe(true);
@@ -81,9 +81,9 @@ describe("defaultClassifier", () => {
   it("gates `config`-tier home admin (set-radio)", () => {
     expect(
       classifier(
-        "admin_command",
+        "remote_admin",
         {
-          target_node: HOME,
+          node: HOME,
           command: "set-radio",
           params: { freqMhz: 915, bwKhz: 125, sf: 9, cr: 5 },
         },
@@ -95,8 +95,8 @@ describe("defaultClassifier", () => {
   it("does NOT gate `benign`-tier home admin (advert)", () => {
     expect(
       classifier(
-        "admin_command",
-        { target_node: HOME, command: "advert", params: { mode: "flood" } },
+        "remote_admin",
+        { node: HOME, command: "advert", params: { mode: "flood" } },
         CTX_CONTACT,
       ),
     ).toBe(false);
@@ -105,8 +105,8 @@ describe("defaultClassifier", () => {
   it("does NOT gate `benign`-tier home admin (sync-time)", () => {
     expect(
       classifier(
-        "admin_command",
-        { target_node: HOME, command: "sync-time" },
+        "remote_admin",
+        { node: HOME, command: "sync-time" },
         CTX_CONTACT,
       ),
     ).toBe(false);
@@ -115,8 +115,8 @@ describe("defaultClassifier", () => {
   it("does NOT gate admin on a non-home target (remote node — M8 territory)", () => {
     expect(
       classifier(
-        "admin_command",
-        { target_node: "rocky-ridge", command: "reboot" },
+        "remote_admin",
+        { node: "rocky-ridge", command: "reboot" },
         CTX_CONTACT,
       ),
     ).toBe(false);
@@ -125,8 +125,8 @@ describe("defaultClassifier", () => {
   it("does NOT gate admin with an unknown command (the M3 facade rejects at the inner)", () => {
     expect(
       classifier(
-        "admin_command",
-        { target_node: HOME, command: "self-destruct" },
+        "remote_admin",
+        { node: HOME, command: "self-destruct" },
         CTX_CONTACT,
       ),
     ).toBe(false);
@@ -150,10 +150,10 @@ describe("defaultClassifier", () => {
   });
 
   it("does NOT gate read-only tools (`get_*`) or `report_outcome`", () => {
-    expect(classifier("get_node_status", {}, CTX_CONTACT)).toBe(false);
-    expect(classifier("get_contacts", {}, CTX_CONTACT)).toBe(false);
-    expect(classifier("get_recent_activity", {}, CTX_CONTACT)).toBe(false);
-    expect(classifier("get_telemetry", { contact: "alice" }, CTX_CONTACT)).toBe(
+    expect(classifier("home_status", {}, CTX_CONTACT)).toBe(false);
+    expect(classifier("home_contacts", {}, CTX_CONTACT)).toBe(false);
+    expect(classifier("recent_activity", {}, CTX_CONTACT)).toBe(false);
+    expect(classifier("remote_status", { node: "alice" }, CTX_CONTACT)).toBe(
       false,
     );
     expect(
@@ -168,23 +168,23 @@ describe("defaultClassifier", () => {
   it("matches home node name case-insensitively (display names aren't opaque ids)", () => {
     expect(
       classifier(
-        "admin_command",
-        { target_node: HOME.toUpperCase(), command: "reboot" },
+        "remote_admin",
+        { node: HOME.toUpperCase(), command: "reboot" },
         CTX_CONTACT,
       ),
     ).toBe(true);
   });
 
   it("returns false on malformed input (no throws — the wrap stays robust)", () => {
-    expect(classifier("admin_command", null, CTX_CONTACT)).toBe(false);
-    expect(classifier("admin_command", 42, CTX_CONTACT)).toBe(false);
-    expect(classifier("admin_command", { target_node: 42 }, CTX_CONTACT)).toBe(
+    expect(classifier("remote_admin", null, CTX_CONTACT)).toBe(false);
+    expect(classifier("remote_admin", 42, CTX_CONTACT)).toBe(false);
+    expect(classifier("remote_admin", { node: 42 }, CTX_CONTACT)).toBe(
       false,
     );
     expect(
       classifier(
-        "admin_command",
-        { target_node: HOME, command: 42 },
+        "remote_admin",
+        { node: HOME, command: 42 },
         CTX_CONTACT,
       ),
     ).toBe(false);
@@ -204,8 +204,8 @@ describe("defaultPreviewBuilder", () => {
         preview: (n: string, p: unknown) => string;
       }
     ).preview(HOME, {});
-    const got = build("admin_command", {
-      target_node: HOME,
+    const got = build("remote_admin", {
+      node: HOME,
       command: "reboot",
     });
     expect(got).toBe(expected);
@@ -218,8 +218,8 @@ describe("defaultPreviewBuilder", () => {
         preview: (n: string, p: unknown) => string;
       }
     ).preview(HOME, params);
-    const got = build("admin_command", {
-      target_node: HOME,
+    const got = build("remote_admin", {
+      node: HOME,
       command: "set-radio",
       params,
     });
@@ -237,8 +237,8 @@ describe("defaultPreviewBuilder", () => {
   });
 
   it("returns a structural fallback for an unknown admin command (does NOT throw)", () => {
-    const got = build("admin_command", {
-      target_node: HOME,
+    const got = build("remote_admin", {
+      node: HOME,
       command: "self-destruct",
     });
     expect(got).toContain("admin_command");
@@ -247,7 +247,7 @@ describe("defaultPreviewBuilder", () => {
   });
 
   it("does not crash on malformed input (defense-in-depth)", () => {
-    expect(() => build("admin_command", null)).not.toThrow();
+    expect(() => build("remote_admin", null)).not.toThrow();
     expect(() => build("send_mesh_message", undefined)).not.toThrow();
     expect(() => build("anything", { circular: undefined })).not.toThrow();
   });
@@ -298,8 +298,8 @@ describe("withConfirmation", () => {
     });
 
     const result: ToolResult = await wrapped(
-      "admin_command",
-      { target_node: HOME, command: "reboot" },
+      "remote_admin",
+      { node: HOME, command: "reboot" },
       CTX_CONTACT,
     );
 
@@ -322,12 +322,12 @@ describe("withConfirmation", () => {
     });
 
     const result = await wrapped(
-      "admin_command",
-      { target_node: HOME, command: "reboot" },
+      "remote_admin",
+      { node: HOME, command: "reboot" },
       CTX_CONTACT,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("operator declined");
   });
 
@@ -342,12 +342,12 @@ describe("withConfirmation", () => {
     });
 
     const result = await wrapped(
-      "admin_command",
-      { target_node: HOME, command: "reboot" },
+      "remote_admin",
+      { node: HOME, command: "reboot" },
       CTX_CONTACT,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("no reason provided");
   });
 
@@ -367,12 +367,12 @@ describe("withConfirmation", () => {
     });
 
     const result = await wrapped(
-      "admin_command",
-      { target_node: HOME, command: "reboot" },
+      "remote_admin",
+      { node: HOME, command: "reboot" },
       CTX_CONTACT,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("approval channel timed out");
     expect(errors).toEqual([thrown]);
   });
@@ -391,12 +391,12 @@ describe("withConfirmation", () => {
       previewBuilder,
     });
 
-    const input = { target_node: HOME, command: "reboot" };
-    await wrapped("admin_command", input, CTX_CONTACT);
+    const input = { node: HOME, command: "reboot" };
+    await wrapped("remote_admin", input, CTX_CONTACT);
 
     expect(confirmerCalls).toHaveLength(1);
     const req = confirmerCalls[0];
-    expect(req?.toolName).toBe("admin_command");
+    expect(req?.toolName).toBe("remote_admin");
     expect(req?.input).toBe(input);
     expect(req?.ctx).toBe(CTX_CONTACT);
     expect((req?.preview ?? "").length).toBeGreaterThan(0);
@@ -424,12 +424,12 @@ describe("withConfirmation", () => {
     });
 
     const result = await wrapped(
-      "admin_command",
-      { target_node: HOME, command: "reboot" },
+      "remote_admin",
+      { node: HOME, command: "reboot" },
       CTX_CONTACT,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("policy bug");
     expect(errors).toHaveLength(1);
   });
@@ -448,12 +448,12 @@ describe("withConfirmation", () => {
     });
 
     const result = await wrapped(
-      "admin_command",
-      { target_node: HOME, command: "reboot" },
+      "remote_admin",
+      { node: HOME, command: "reboot" },
       CTX_CONTACT,
     );
 
-    expect(result.content).toMatch(/^error: admin_command denied:/);
+    expect(result.content).toMatch(/^error: remote_admin denied:/);
     expect(result.content).toContain("preview bug");
     expect(errors).toHaveLength(1);
   });
@@ -472,8 +472,8 @@ describe("LoggingPermissiveConfirmer", () => {
     const confirmer = new LoggingPermissiveConfirmer({ logger });
 
     const decision = await confirmer.confirm({
-      toolName: "admin_command",
-      input: { target_node: HOME, command: "reboot" },
+      toolName: "remote_admin",
+      input: { node: HOME, command: "reboot" },
       ctx: CTX_CONTACT,
       preview: "preview text",
     });
@@ -483,7 +483,7 @@ describe("LoggingPermissiveConfirmer", () => {
     // The log line carries the tool name, ctx kind, and preview text — the
     // minimum needed for an audit scrape to recover the gated call.
     const line = lines[0] ?? "";
-    expect(line).toContain("admin_command");
+    expect(line).toContain("remote_admin");
     expect(line).toContain("contact");
     expect(line).toContain("preview text");
   });
@@ -493,8 +493,8 @@ describe("LoggingPermissiveConfirmer", () => {
     const confirmer = new LoggingPermissiveConfirmer({ logger });
     const { confirm } = confirmer;
     const decision = await confirm({
-      toolName: "admin_command",
-      input: { target_node: HOME, command: "reboot" },
+      toolName: "remote_admin",
+      input: { node: HOME, command: "reboot" },
       ctx: CTX_CONTACT,
       preview: "preview",
     });

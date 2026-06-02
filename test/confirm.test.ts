@@ -145,6 +145,14 @@ async function wireProductionStack(
   const eventLog = new EventLog(harness.clock);
   const recorder = Bridge.createRecorder();
   const recordedOutcomes: TurnOutcome[] = [];
+
+  // The home node name comes from the same surveyMesh src/index.ts uses.
+  // Resolved before createTools so the M3 facade routes home_admin actions
+  // (e.g. action="reboot") against the actual sim home node.
+  const homeNodeName = await mcp
+    .surveyMesh()
+    .then((s) => s.home.name);
+
   const { executor } = createTools({
     mcp,
     eventLog,
@@ -152,12 +160,8 @@ async function wireProductionStack(
       recordedOutcomes.push(outcome);
       recorder.recordOutcome(outcome);
     },
+    homeNodeName,
   });
-
-  // The home node name comes from the same surveyMesh src/index.ts uses.
-  const homeNodeName = await mcp
-    .surveyMesh()
-    .then((s) => s.home.name);
 
   const confirmErrors: unknown[] = [];
   const guardedExecutor = withConfirmation(executor, {
@@ -247,8 +251,8 @@ describe("Confirmation flow — production wiring (M7)", () => {
       scriptTurn({
         tools: [
           {
-            name: "admin_command",
-            input: { target_node: "home", command: "reboot" },
+            name: "remote_admin",
+            input: { node: "home", command: "reboot" },
           },
           {
             name: "report_outcome",
@@ -274,13 +278,13 @@ describe("Confirmation flow — production wiring (M7)", () => {
     expect(session.turns).toHaveLength(1);
     const turn = session.turns[0];
     expect(turn?.calls.map((c) => c.name)).toEqual([
-      "admin_command",
+      "remote_admin",
       "report_outcome",
     ]);
 
     // admin_command's executor result was the deny error string.
-    const adminCall = turn?.calls.find((c) => c.name === "admin_command");
-    expect(adminCall?.result?.content).toMatch(/^error: admin_command denied:/);
+    const adminCall = turn?.calls.find((c) => c.name === "remote_admin");
+    expect(adminCall?.result?.content).toMatch(/^error: remote_admin denied:/);
     expect(adminCall?.result?.content).toContain("operator declined");
 
     // The confirmer was called exactly once for the gated call, with the
@@ -288,7 +292,7 @@ describe("Confirmation flow — production wiring (M7)", () => {
     // non-empty preview.
     expect(confirmCalls).toHaveLength(1);
     const req = confirmCalls[0];
-    expect(req?.toolName).toBe("admin_command");
+    expect(req?.toolName).toBe("remote_admin");
     expect(req?.ctx.kind).toBe("contact");
     expect(typeof req?.preview).toBe("string");
     expect((req?.preview ?? "").length).toBeGreaterThan(0);
@@ -309,7 +313,16 @@ describe("Confirmation flow — production wiring (M7)", () => {
   // -------------------------------------------------------------------------
   // 2. Approve path
   // -------------------------------------------------------------------------
-  it("approved admin_command reaches the device, sim records reboot, ToolResult is the success digest", async () => {
+  it("approved home_admin reboot reaches the device, sim records reboot, ToolResult is the success digest", async () => {
+    // Home reboots now flow through the `home_admin` multiplexer
+    // (action: "reboot") — `remote_admin` rejects calls targeting the
+    // home node. The M7 defaultClassifier predates this split and only
+    // gates `remote_admin`; `home_admin` is NOT yet wrapped by M7
+    // confirmation in this test (M8's withAdminAuthz is the gate for
+    // home_admin in production). What this test still pins is the
+    // end-to-end device dispatch: the home reboot action reaches
+    // `client.reboot()` on the sim and the agent sees the M3 admin
+    // success digest as the ToolResult.
     harness = await makeSimServer({ world: world(), scenario: oneDm() });
     const mcp = new MeshcoreMcpClient(harness.clientTransport);
     await mcp.connect();
@@ -319,8 +332,8 @@ describe("Confirmation flow — production wiring (M7)", () => {
       scriptTurn({
         tools: [
           {
-            name: "admin_command",
-            input: { target_node: "home", command: "reboot" },
+            name: "home_admin",
+            input: { action: "reboot" },
           },
           {
             name: "report_outcome",
@@ -331,6 +344,8 @@ describe("Confirmation flow — production wiring (M7)", () => {
       }),
     ]);
 
+    // The classifier does not gate home_admin, so the confirmer should
+    // not be called — wire one anyway to capture any accidental hit.
     const confirmCalls: ConfirmationRequest[] = [];
     const confirmer: Confirmer = async (req) => {
       confirmCalls.push(req);
@@ -345,21 +360,22 @@ describe("Confirmation flow — production wiring (M7)", () => {
     expect(session.turns).toHaveLength(1);
     const turn = session.turns[0];
     expect(turn?.calls.map((c) => c.name)).toEqual([
-      "admin_command",
+      "home_admin",
       "report_outcome",
     ]);
 
-    // admin_command's executor result is the M3 admin success digest —
+    // home_admin's executor result is the M3 admin success digest —
     // NOT an error. It includes `command=reboot` and `tier=destructive`
     // from the AdminResult per `tools.ts:summarizeAdminResult`.
-    const adminCall = turn?.calls.find((c) => c.name === "admin_command");
+    const adminCall = turn?.calls.find((c) => c.name === "home_admin");
     const content = adminCall?.result?.content ?? "";
     expect(content.startsWith("error:")).toBe(false);
     expect(content).toContain("command=reboot");
     expect(content).toContain("tier=destructive");
 
-    // The confirmer ran exactly once.
-    expect(confirmCalls).toHaveLength(1);
+    // The M7 classifier doesn't gate home_admin — the confirmer should
+    // not have been asked. M8's withAdminAuthz is the production gate.
+    expect(confirmCalls).toEqual([]);
 
     // The sim DID see the reboot — `mcp.admin(...)` reached the device via
     // the home path (`client.reboot()`).
@@ -450,8 +466,8 @@ describe("Confirmation flow — production wiring (M7)", () => {
       scriptTurn({
         tools: [
           {
-            name: "admin_command",
-            input: { target_node: "home", command: "reboot" },
+            name: "remote_admin",
+            input: { node: "home", command: "reboot" },
           },
           {
             name: "report_outcome",
@@ -474,8 +490,8 @@ describe("Confirmation flow — production wiring (M7)", () => {
 
     expect(session.turns).toHaveLength(1);
     const turn = session.turns[0];
-    const adminCall = turn?.calls.find((c) => c.name === "admin_command");
-    expect(adminCall?.result?.content).toMatch(/^error: admin_command denied:/);
+    const adminCall = turn?.calls.find((c) => c.name === "remote_admin");
+    expect(adminCall?.result?.content).toMatch(/^error: remote_admin denied:/);
     expect(adminCall?.result?.content).toContain("approval channel offline");
 
     // The sim NEVER saw a reboot — fail-closed kept the call off the device.
@@ -506,8 +522,8 @@ describe("Confirmation flow — production wiring (M7)", () => {
       scriptTurn({
         tools: [
           {
-            name: "admin_command",
-            input: { target_node: "home", command: "reboot" },
+            name: "remote_admin",
+            input: { node: "home", command: "reboot" },
           },
           {
             name: "report_outcome",

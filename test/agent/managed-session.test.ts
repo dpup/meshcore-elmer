@@ -120,7 +120,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
     const tools: CustomToolDef[] = [
       {
         type: "custom",
-        name: "get_node_status",
+        name: "home_status",
         description: "diagnostic snapshot of the home node",
         input_schema: { type: "object", properties: {} },
       },
@@ -128,7 +128,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
 
     // The agent's scripted turn: read a node, then terminate with `reply`.
     const dispatches: ScriptedDispatch[] = [
-      { name: "get_node_status", input: {} },
+      { name: "home_status", input: {} },
       {
         name: "report_outcome",
         input: { decision: "reply", reason: "alice asked for node status" },
@@ -144,7 +144,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
     const observed: Array<{ name: string; input: unknown; ctx: TurnContext }> =
       [];
     const programmed: Record<string, string> = {
-      get_node_status: "home node ok",
+      home_status: "home node ok",
       // The synthesized shim handles report_outcome internally — the
       // executor here is never invoked for it (registry omits it).
     };
@@ -194,7 +194,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
     //     executor with the right (name, input, ctx). `report_outcome` is
     //     handled by the synthesized shim — the executor never sees it.
     expect(observed).toEqual([
-      { name: "get_node_status", input: {}, ctx: channelCtx },
+      { name: "home_status", input: {}, ctx: channelCtx },
     ]);
 
     // The runner was driven against `sessionId` with the registered tools —
@@ -204,7 +204,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
     expect(fake.runnerCalls).toHaveLength(1);
     expect(fake.runnerCalls[0]?.sessionId).toBe("sesn_abc");
     const registeredNames = fake.runnerCalls[0]?.opts.tools.map((t) => t.name);
-    expect(registeredNames).toEqual(["get_node_status", "report_outcome"]);
+    expect(registeredNames).toEqual(["home_status", "report_outcome"]);
 
     // The runner posted back the executor's content for the real tool, and
     // the shim's "ok" ack for report_outcome.

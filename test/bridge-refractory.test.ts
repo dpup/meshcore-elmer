@@ -118,6 +118,7 @@ describe("Bridge + coalescer — production wiring enforces the channel transmit
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     // Two scripted turns. Each tries to send_mesh_message + report reply.

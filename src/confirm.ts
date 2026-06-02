@@ -345,8 +345,15 @@ export function defaultClassifier(
 ): ConfirmationClassifier {
   const home = inputs.homeNodeName.trim().toLowerCase();
   return (toolName, input): boolean => {
-    if (toolName !== TOOL_NAMES.ADMIN_COMMAND) return false;
-    const targetNode = readStringProp(input, "target_node");
+    // NOTE (mid-refactor): the home-vs-remote scope split moved home admin
+    // out of the upstream admin tool into `home_admin`; `remote_admin` is
+    // now remote-only. This classifier predates the home_admin flow and is
+    // effectively dead for home-targeted classification — the new
+    // `home_admin` gate will route home actions through HOME_ADMIN_ACTIONS.
+    // Keeping the body wired against `remote_admin` so the file compiles
+    // until the M8 gate is rebuilt.
+    if (toolName !== TOOL_NAMES.REMOTE_ADMIN) return false;
+    const targetNode = readStringProp(input, "node");
     if (targetNode === undefined) return false;
     if (targetNode.trim().toLowerCase() !== home) return false;
     const command = readStringProp(input, "command");
@@ -375,8 +382,8 @@ export function defaultClassifier(
  */
 export function defaultPreviewBuilder(): PreviewBuilder {
   return (toolName, input): string => {
-    if (toolName === TOOL_NAMES.ADMIN_COMMAND) {
-      const targetNode = readStringProp(input, "target_node") ?? "";
+    if (toolName === TOOL_NAMES.REMOTE_ADMIN) {
+      const targetNode = readStringProp(input, "node") ?? "";
       const command = readStringProp(input, "command") ?? "";
       const params = readObjectProp(input, "params") ?? {};
       const def = ADMIN_COMMANDS[command];

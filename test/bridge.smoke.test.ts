@@ -114,6 +114,7 @@ describe("Bridge — live smoke against ManagedAgentSession (gated on ANTHROPIC_
           recordedOutcomes.push(outcome);
           recorder.recordOutcome(outcome);
         },
+        homeNodeName: "test-home",
       });
 
       // Bootstrap idempotently against the real cloud — reattaches if the

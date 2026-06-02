@@ -42,7 +42,7 @@ describe("FakeAgentSession — scripted deterministic replay (M2)", () => {
     // `reply` outcome — the exact shape every downstream M3+ test will use.
     const script = scriptTurn({
       tools: [
-        { name: "get_node_status", input: {} },
+        { name: "home_status", input: {} },
         {
           name: "send_mesh_message",
           input: { target: "alice", text: "node ok" },
@@ -55,7 +55,7 @@ describe("FakeAgentSession — scripted deterministic replay (M2)", () => {
     // A stub executor that returns one programmed ToolResult per tool name —
     // exercises that the fake awaits each result and threads it through.
     const programmed: Record<string, ToolResult> = {
-      get_node_status: { content: "home node ok" },
+      home_status: { content: "home node ok" },
       send_mesh_message: { content: "queued for transmit" },
     };
     const observed: { name: string; input: unknown; ctx: TurnContext }[] = [];
@@ -73,7 +73,7 @@ describe("FakeAgentSession — scripted deterministic replay (M2)", () => {
     // The executor saw exactly the scripted (name, input, ctx) tuples in
     // order — no extra calls, no reorderings, no missed calls.
     expect(observed).toEqual([
-      { name: "get_node_status", input: {}, ctx: channelCtx },
+      { name: "home_status", input: {}, ctx: channelCtx },
       {
         name: "send_mesh_message",
         input: { target: "alice", text: "node ok" },
@@ -92,7 +92,7 @@ describe("FakeAgentSession — scripted deterministic replay (M2)", () => {
     // The fake's internal log mirrors what the executor saw — same shape on
     // both surfaces, available for richer downstream assertions.
     expect(fake.calls.map((c) => c.name)).toEqual([
-      "get_node_status",
+      "home_status",
       "send_mesh_message",
     ]);
     expect(fake.turns).toHaveLength(1);

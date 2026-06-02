@@ -53,7 +53,10 @@ import { ManagedAgentSession } from "./agent/managed-session.js";
 import type { ToolResult, TurnOutcome } from "./agent/session.js";
 import { buildSystemPrompt } from "./agent/prompt.js";
 import { createTools } from "./agent/tools.js";
-import { buildAdminCatalogue } from "./agent/admin-catalogue.js";
+import {
+  buildHomeAdminCatalogue,
+  buildRemoteAdminCatalogue,
+} from "./agent/admin-catalogue.js";
 import { createLogger } from "./logger.js";
 import type { Logger, LogFields } from "./logger.js";
 import { createAudit } from "./admin/audit.js";
@@ -699,21 +702,37 @@ export async function main(): Promise<BootHandles> {
     recorder.recordOutcome(outcome);
   };
 
-  // Build the admin-command catalogue once at boot so the agent sees
-  // every enumerated meshcore-mcp command name + tier + scope + params
-  // in its `admin_command` tool description on every turn — no separate
-  // discovery tool call needed. Built synchronously from the imported
-  // `ADMIN_COMMANDS` registry; the same catalogue feeds the unknown-
-  // command rejection's error in `withAdminAuthz` (so a wrong guess
-  // returns the valid set in the error too).
-  const adminCatalogue = buildAdminCatalogue();
+  // Build the two admin catalogues once at boot so the agent sees the
+  // full home_admin action surface AND the full remote_admin command
+  // surface in its system prompt on every turn — no separate discovery
+  // tool call needed (PRD §7 scope-split).
+  //
+  // - `homeAdminCatalogue` is derived from this process's own
+  //   {@link HOME_ADMIN_ACTIONS} registry (16 entries).
+  // - `remoteAdminCatalogue` is derived from upstream `ADMIN_COMMANDS`
+  //   (~48 entries). The same string also feeds `withAdminAuthz`'s
+  //   unknown-command rejection so a wrong guess returns the valid set.
+  const homeAdminCatalogue = buildHomeAdminCatalogue();
+  const remoteAdminCatalogue = buildRemoteAdminCatalogue();
   logger.info(
-    `admin catalogue loaded — ${adminCatalogue.split("\n").length} commands`,
+    `admin catalogues loaded — ` +
+      `home=${homeAdminCatalogue.split("\n").length} actions, ` +
+      `remote=${remoteAdminCatalogue.split("\n").length} commands`,
   );
+
+  // Read the home node's advertised name once at startup — the
+  // {@link createAdminPolicy} uses it to match the home node against an
+  // explicit `"home"`/by-name entry in `adminPolicy` (PRD §8.6 — "the home
+  // node is an implicit, always-present entry"), and `home_admin` keys its
+  // upstream `admin` dispatch on this name. A separate `surveyMesh()`
+  // keeps M5's bridge home-pubkey discovery unchanged.
+  logger.info("reading home node identity for M8 admin gating");
+  const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
 
   const { tools, executor } = createTools({
     mcp,
     eventLog,
+    homeNodeName,
     recordOutcome: loggedRecordOutcome,
     messageMaxChars: config.messageMaxChars,
     // Structural enforcement of the reply→send invariant: the agent
@@ -724,14 +743,6 @@ export async function main(): Promise<BootHandles> {
     // M3 facade module to the bridge's runtime state.
     turnHadSuccessfulSend: () => turnHadSuccessfulSend,
   });
-
-  // M8: read the home node's advertised name once at startup — the
-  // {@link createAdminPolicy} uses it to match the home node against an
-  // explicit `"home"`/by-name entry in `adminPolicy` (PRD §8.6 — "the home
-  // node is an implicit, always-present entry"). A separate `surveyMesh()`
-  // keeps M5's bridge home-pubkey discovery unchanged.
-  logger.info("reading home node identity for M8 admin gating");
-  const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
 
   // M8: durable audit sink — one JSON line per record to **stderr** (stdout
   // is owned by the MCP subprocess). PRD §8.7: "Every admin tool invocation
@@ -895,7 +906,11 @@ export async function main(): Promise<BootHandles> {
     previewBuilder: defaultPreviewBuilder(),
     audit,
     clock,
-    adminCatalogue,
+    // Only remote_admin's unknown-command rejection grows with the
+    // catalogue — home_admin lists `Object.keys(HOME_ADMIN_ACTIONS)`
+    // inline (small, in-process), so the wrap only needs the remote
+    // side here.
+    adminCatalogue: remoteAdminCatalogue,
     onError: (err) => {
       logger.error("admin authz flow error (fail-closed)", err);
     },
@@ -938,7 +953,10 @@ export async function main(): Promise<BootHandles> {
           ? undefined
           : { name: config.adminChannel, index: adminChannelIdx },
       memoryEnabled: !config.disableMemory,
-      adminCatalogue,
+      adminCatalogue: {
+        home: homeAdminCatalogue,
+        remote: remoteAdminCatalogue,
+      },
     }),
   });
   state = persistIfChanged(config.stateFile, state, { ...state, agentId });

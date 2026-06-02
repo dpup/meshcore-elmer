@@ -139,6 +139,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     // Two scripted turns — one per cadence tick. Each calls get_node_status
@@ -147,7 +148,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
     const session = new FakeAgentSession([
       scriptTurn({
         tools: [
-          { name: "get_node_status", input: {} },
+          { name: "home_status", input: {} },
           {
             name: "report_outcome",
             input: { decision: "ignore", reason: "all normal" },
@@ -157,7 +158,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
       }),
       scriptTurn({
         tools: [
-          { name: "get_node_status", input: {} },
+          { name: "home_status", input: {} },
           {
             name: "report_outcome",
             input: { decision: "ignore", reason: "still normal" },
@@ -210,7 +211,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
     expect(turn1?.ctx.contactKey).toBeUndefined();
     // Tool sequence pinned: review status, then report ignore.
     expect(turn1?.calls.map((c) => c.name)).toEqual([
-      "get_node_status",
+      "home_status",
       "report_outcome",
     ]);
 
@@ -270,6 +271,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     const reportText = "rocky-ridge offline";
@@ -277,7 +279,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
     const session = new FakeAgentSession([
       scriptTurn({
         tools: [
-          { name: "get_node_status", input: {} },
+          { name: "home_status", input: {} },
           // Channel target via the bare numeric index (PRD §9.2).
           {
             name: "send_mesh_message",
@@ -330,7 +332,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
     expect(session.turns).toHaveLength(1);
     expect(session.turns[0]?.ctx.kind).toBe("autonomous");
     expect(session.turns[0]?.calls.map((c) => c.name)).toEqual([
-      "get_node_status",
+      "home_status",
       "send_mesh_message",
       "report_outcome",
     ]);
@@ -390,6 +392,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     // Turn order matters: the DM at t=10s fires its window around
@@ -409,7 +412,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
       // The supervisor's autonomous turn.
       scriptTurn({
         tools: [
-          { name: "get_node_status", input: {} },
+          { name: "home_status", input: {} },
           {
             name: "report_outcome",
             input: { decision: "ignore", reason: "all normal" },
@@ -502,6 +505,7 @@ describe("Supervisor + bridge — scheduled check-ins (M6)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     // No scripted turns: if a tick somehow fires after stop, the

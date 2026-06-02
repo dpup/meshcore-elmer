@@ -135,6 +135,7 @@ describe("Bridge — inbound spine end-to-end over the sim (M4)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     // The scripted turn the FakeAgentSession will replay when the bridge
@@ -269,6 +270,7 @@ describe("Bridge — inbound spine end-to-end over the sim (M4)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     const scripted: TurnOutcome = {

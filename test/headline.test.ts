@@ -285,8 +285,8 @@ function headlineScripts(): ScriptedTurn[] {
     scriptTurn({
       tools: [
         {
-          name: "admin_command",
-          input: { target_node: "rocky-ridge", command: "reboot" },
+          name: "remote_admin",
+          input: { node: "rocky-ridge", command: "reboot" },
         },
         {
           name: "report_outcome",
@@ -299,8 +299,8 @@ function headlineScripts(): ScriptedTurn[] {
     scriptTurn({
       tools: [
         {
-          name: "admin_command",
-          input: { target_node: "rocky-ridge", command: "reboot" },
+          name: "remote_admin",
+          input: { node: "rocky-ridge", command: "reboot" },
         },
         {
           name: "report_outcome",
@@ -319,8 +319,8 @@ function headlineScripts(): ScriptedTurn[] {
     scriptTurn({
       tools: [
         {
-          name: "admin_command",
-          input: { target_node: "rocky-ridge", command: "reboot" },
+          name: "remote_admin",
+          input: { node: "rocky-ridge", command: "reboot" },
         },
         {
           name: "report_outcome",
@@ -339,9 +339,9 @@ function headlineScripts(): ScriptedTurn[] {
     scriptTurn({
       tools: [
         {
-          name: "admin_command",
+          name: "remote_admin",
           input: {
-            target_node: "rocky-ridge",
+            node: "rocky-ridge",
             command: "set-admin-password",
             params: { password: "hunter2" },
           },
@@ -363,9 +363,9 @@ function headlineScripts(): ScriptedTurn[] {
     scriptTurn({
       tools: [
         {
-          name: "admin_command",
+          name: "remote_admin",
           input: {
-            target_node: "rocky-ridge",
+            node: "rocky-ridge",
             command: "set-radio",
             params: { freqMhz: 869.5, bwKhz: 250, sf: 9, cr: 5 },
           },
@@ -381,7 +381,7 @@ function headlineScripts(): ScriptedTurn[] {
     // on the public general channel.
     scriptTurn({
       tools: [
-        { name: "get_node_status", input: {} },
+        { name: "home_status", input: {} },
         {
           name: "send_mesh_message",
           input: { target: "#7", text: "rocky-ridge appears offline" },
@@ -452,6 +452,7 @@ async function runOnce(): Promise<RunObservations> {
       recordedOutcomes.push(outcome);
       recorder.recordOutcome(outcome);
     },
+    homeNodeName: "test-home",
   });
 
   // Read the home node identity + admin channel slot — exactly as
@@ -855,7 +856,7 @@ describe("M8 headline acceptance — full stack over the sim", () => {
     expect(lastTurn?.ctx.kind).toBe("autonomous");
     // It called get_node_status + send_mesh_message + report_outcome.
     expect(lastTurn?.calls.map((c) => c.name)).toEqual([
-      "get_node_status",
+      "home_status",
       "send_mesh_message",
       "report_outcome",
     ]);

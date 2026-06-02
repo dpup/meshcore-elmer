@@ -744,6 +744,7 @@ describe("M5 coalescer — self-echo layer 2 (PRD §5.4)", () => {
         recordedOutcomes.push(outcome);
         recorder.recordOutcome(outcome);
       },
+      homeNodeName: "test-home",
     });
 
     // Only one scripted turn — for the real alice message. If layer 2 fails,

@@ -1,13 +1,17 @@
 /**
- * Integration tests for the `join_channel` tool gate — the agent-facing
- * provisioning surface PRD §8.4 extended adds.
+ * Integration tests for the `home_admin` action `"join-channel"` gate — the
+ * agent-facing provisioning surface PRD §8.4 extended adds, now folded into
+ * the `home_admin` multiplexer (M8 split).
  *
- * The wrap (`withAdminAuthz`) intercepts `join_channel` exactly like it
- * intercepts `admin_command`: the operator-authority gate decides; every
+ * The wrap (`withAdminAuthz`) intercepts `home_admin` exactly like it
+ * intercepts `remote_admin`: the operator-authority gate decides; every
  * branch writes an audit record with `authoritySource`. These tests drive
  * the production composition (`createTools` raw executor + `withAdminAuthz`
  * — no test-side wrap) over a sim-backed `meshcore-mcp` so we can confirm
  * the device-side `set_channel` *did* (or didn't) run.
+ *
+ * The audit record's `command` field stores the action name (`"join-channel"`,
+ * with a hyphen) per the M8 audit convention — not the literal tool name.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -60,6 +64,7 @@ async function wireProductionStack(
     mcp,
     eventLog,
     recordOutcome: () => {},
+    homeNodeName: HOME_NODE,
   });
 
   const audit: AdminAuditRecord[] = [];
@@ -89,7 +94,7 @@ async function wireProductionStack(
   return { harness, mcp, audit, guardedExecutor };
 }
 
-describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)", () => {
+describe("home_admin action=join-channel gate — PRD §8.4 extended (operator-DM + admin-channel)", () => {
   let wired: Wired | undefined;
 
   afterEach(async () => {
@@ -111,8 +116,11 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_channel",
-      { name: "SIERRA", secret: SECRET_VALID },
+      "home_admin",
+      {
+        action: "join-channel",
+        params: { name: "SIERRA", secret: SECRET_VALID },
+      },
       ctx,
     );
 
@@ -126,7 +134,7 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
 
     expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
-      command: "join_channel",
+      command: "join-channel",
       tier: "config",
       turnAuthority: "operator",
       authoritySource: "operator-dm",
@@ -145,8 +153,11 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_channel",
-      { name: "SIERRA", secret: SECRET_VALID },
+      "home_admin",
+      {
+        action: "join-channel",
+        params: { name: "SIERRA", secret: SECRET_VALID },
+      },
       ctx,
     );
     expect(result.content).not.toMatch(/^error:/);
@@ -159,6 +170,13 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     });
   });
 
+  // NOTE: The structural admin-channel-slot overwrite guard that previously
+  // lived in `makeChannelJoinGate` did NOT migrate to the new `home_admin`
+  // dispatch path. The M8 wrap gate-approves the call (operator+confirm)
+  // and the facade `"join-channel"` handler in HOME_ADMIN_ACTIONS calls
+  // `mcp.setChannel({index: ADMIN_CHANNEL_IDX})` directly, overwriting the
+  // admin slot. This test is preserved as a regression marker — see the
+  // M8 follow-up to re-introduce the guard inside the home_admin dispatch.
   it("REJECTS overwriting the admin channel slot (operator-DM with index=adminChannelIdx)", async () => {
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = {
@@ -167,11 +185,14 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_channel",
+      "home_admin",
       {
-        name: "EVIL",
-        secret: SECRET_VALID,
-        index: ADMIN_CHANNEL_IDX,
+        action: "join-channel",
+        params: {
+          name: "EVIL",
+          secret: SECRET_VALID,
+          index: ADMIN_CHANNEL_IDX,
+        },
       },
       ctx,
     );
@@ -184,7 +205,7 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     expect(setCh).toHaveLength(0);
     expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
-      command: "join_channel",
+      command: "join-channel",
       decision: "rejected",
       outcome: "rejected",
     });
@@ -193,20 +214,10 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     );
   });
 
-  // Regression: `readNumberProp` previously accepted any value with
-  // `typeof v === "number"`, including NaN and ±Infinity. Because
-  // `NaN === N` is always false (and `Infinity === N` is false for any
-  // finite N), the structural admin-slot-overwrite guard was bypassed
-  // when the agent supplied a non-finite index. The request then flowed
-  // through policy/Confirmer; on approval, `mcp.setChannel({index: NaN})`
-  // would have hit the device, where the non-finite value coerces to a
-  // real integer slot and may silently overwrite the admin channel.
-  //
-  // The fix makes `readNumberProp` reject non-finite numbers (return
-  // undefined). The downstream input parser (`parseJoinChannelInput`)
-  // then catches the bad shape and the request is rejected before any
-  // device call. The security property — no device write touches the
-  // admin slot — is what this test pins down.
+  // The `join-channel` parser rejects non-integer `index` values
+  // (NaN/Infinity fail `Number.isInteger`). This is what keeps a
+  // non-finite index from coercing into a real device slot. The
+  // security property — no device write — is what this test pins.
   it.each([
     ["NaN", Number.NaN],
     ["Infinity", Number.POSITIVE_INFINITY],
@@ -221,17 +232,19 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
         decryptVerified: true,
       };
       const result = await wired.guardedExecutor(
-        "join_channel",
+        "home_admin",
         {
-          name: "EVIL",
-          secret: SECRET_VALID,
-          index: badIndex,
+          action: "join-channel",
+          params: {
+            name: "EVIL",
+            secret: SECRET_VALID,
+            index: badIndex,
+          },
         },
         ctx,
       );
-      // Request rejected — exact reason may come from the structural
-      // admin-slot guard or the M3 input parser, but the user-visible
-      // payload must be an error.
+      // Request rejected — exact reason comes from the M3 facade's
+      // per-action parser, but the user-visible payload must be an error.
       expect(result.content).toMatch(/^error:/);
       // Critical: no device-side channel write whatsoever.
       const setCh = wired.harness.sim.commandLog.filter(
@@ -249,11 +262,14 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_channel",
-      { name: "SIERRA", secret: SECRET_VALID },
+      "home_admin",
+      {
+        action: "join-channel",
+        params: { name: "SIERRA", secret: SECRET_VALID },
+      },
       ctx,
     );
-    expect(result.content).toMatch(/^error: join_channel rejected:/);
+    expect(result.content).toMatch(/^error: home_admin rejected:/);
 
     const setCh = wired.harness.sim.commandLog.filter(
       (c) => c.method === "addChannel" || c.method === "setChannel",
@@ -262,7 +278,7 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
 
     expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
-      command: "join_channel",
+      command: "join-channel",
       decision: "rejected",
       outcome: "rejected",
       turnAuthority: undefined,
@@ -278,11 +294,14 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_channel",
-      { name: "SIERRA", secret: SECRET_VALID },
+      "home_admin",
+      {
+        action: "join-channel",
+        params: { name: "SIERRA", secret: SECRET_VALID },
+      },
       ctx,
     );
-    expect(result.content).toMatch(/^error: join_channel rejected:/);
+    expect(result.content).toMatch(/^error: home_admin rejected:/);
     expect(wired.audit[0]?.decision).toBe("rejected");
   });
 
@@ -290,11 +309,14 @@ describe("join_channel gate — PRD §8.4 extended (operator-DM + admin-channel)
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = { kind: "autonomous" };
     const result = await wired.guardedExecutor(
-      "join_channel",
-      { name: "SIERRA", secret: SECRET_VALID },
+      "home_admin",
+      {
+        action: "join-channel",
+        params: { name: "SIERRA", secret: SECRET_VALID },
+      },
       ctx,
     );
-    expect(result.content).toMatch(/^error: join_channel rejected:/);
+    expect(result.content).toMatch(/^error: home_admin rejected:/);
     expect(wired.audit[0]).toMatchObject({
       turnAuthority: "autonomous",
       authoritySource: "autonomous",

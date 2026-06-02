@@ -564,6 +564,40 @@ export class MeshcoreMcpClient {
   }
 
   /**
+   * `set_auto_add_contacts` — toggle whether new contacts heard via
+   * adverts are added to the local roster automatically (`autoAdd: true`,
+   * the companion default) or only when explicitly imported
+   * (`autoAdd: false`). Local-only companion call; no mesh traffic.
+   * Pairs with `removeContact` for a curated contact list.
+   */
+  async setAutoAddContacts(
+    autoAdd: boolean,
+  ): Promise<{ autoAdd: boolean }> {
+    return this.callStructured<{ autoAdd: boolean }>(
+      "set_auto_add_contacts",
+      { autoAdd },
+    );
+  }
+
+  /**
+   * `set_contact_path` — pin an explicit forwarding path to a contact.
+   * Advanced; for static routing when automatic path discovery is wrong
+   * or undesirable. `pathHex` is a sequence of repeater path-hash bytes
+   * (up to 64 bytes / 128 hex chars). Pass `""` to mark the contact as
+   * direct (no repeaters). Local-only companion call; no mesh traffic.
+   */
+  async setContactPath(
+    target: string,
+    pathHex: string,
+  ): Promise<{ name: string; publicKey: string; pathHex: string }> {
+    return this.callStructured<{
+      name: string;
+      publicKey: string;
+      pathHex: string;
+    }>("set_contact_path", { target, pathHex });
+  }
+
+  /**
    * Fold one pulled batch into the cursor/dedupe state, returning only the
    * genuinely-new events — the shared core of the seeding pull and every
    * notify-driven pull.

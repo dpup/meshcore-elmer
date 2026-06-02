@@ -68,6 +68,7 @@ async function wireProductionStack(
     mcp,
     eventLog,
     recordOutcome: () => {},
+    homeNodeName: HOME_NODE,
   });
 
   const audit: AdminAuditRecord[] = [];
@@ -106,7 +107,7 @@ function expectedHashtagKey(name: string): string {
     .slice(0, 32);
 }
 
-describe("join_hashtag_channel — public-channel key derivation + gate", () => {
+describe("home_admin action=join-hashtag-channel — public-channel key derivation + gate", () => {
   let wired: Wired | undefined;
 
   afterEach(async () => {
@@ -125,8 +126,11 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_hashtag_channel",
-      { name: "bayarea" },
+      "home_admin",
+      {
+        action: "join-hashtag-channel",
+        params: { name: "bayarea" },
+      },
       ctx,
     );
     expect(result.content).not.toMatch(/^error:/);
@@ -153,8 +157,11 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_hashtag_channel",
-      { name: "#Europe" },
+      "home_admin",
+      {
+        action: "join-hashtag-channel",
+        params: { name: "#Europe" },
+      },
       ctx,
     );
     expect(result.content).not.toMatch(/^error:/);
@@ -168,6 +175,10 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
     });
   });
 
+  // NOTE: same regression as join-channel.test.ts — the structural
+  // admin-channel-slot overwrite guard from `makeChannelJoinGate` did NOT
+  // migrate to the new home_admin dispatch path. Preserved as a marker
+  // until the guard is re-introduced.
   it("REJECTS overwriting the admin channel slot (index === adminChannelIdx)", async () => {
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = {
@@ -176,8 +187,11 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_hashtag_channel",
-      { name: "evil", index: ADMIN_CHANNEL_IDX },
+      "home_admin",
+      {
+        action: "join-hashtag-channel",
+        params: { name: "evil", index: ADMIN_CHANNEL_IDX },
+      },
       ctx,
     );
     expect(result.content).toMatch(/cannot overwrite the admin channel slot/);
@@ -187,7 +201,7 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
     expect(sets).toHaveLength(0);
     expect(wired.audit).toHaveLength(1);
     expect(wired.audit[0]).toMatchObject({
-      command: "join_hashtag_channel",
+      command: "join-hashtag-channel",
       decision: "rejected",
       outcome: "rejected",
     });
@@ -201,15 +215,18 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_hashtag_channel",
-      { name: "##bayarea" },
+      "home_admin",
+      {
+        action: "join-hashtag-channel",
+        params: { name: "##bayarea" },
+      },
       ctx,
     );
     expect(result.content).toMatch(/^error:/);
     expect(result.content).toMatch(/more than one `#`/);
   });
 
-  it("REJECTS a non-operator DM (gate parity with join_channel)", async () => {
+  it("REJECTS a non-operator DM (gate parity with join-channel)", async () => {
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = {
       kind: "contact",
@@ -217,13 +234,16 @@ describe("join_hashtag_channel — public-channel key derivation + gate", () => 
       decryptVerified: true,
     };
     const result = await wired.guardedExecutor(
-      "join_hashtag_channel",
-      { name: "bayarea" },
+      "home_admin",
+      {
+        action: "join-hashtag-channel",
+        params: { name: "bayarea" },
+      },
       ctx,
     );
-    expect(result.content).toMatch(/^error: join_hashtag_channel rejected:/);
+    expect(result.content).toMatch(/^error: home_admin rejected:/);
     expect(wired.audit[0]).toMatchObject({
-      command: "join_hashtag_channel",
+      command: "join-hashtag-channel",
       decision: "rejected",
       outcome: "rejected",
     });
