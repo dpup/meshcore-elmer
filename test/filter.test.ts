@@ -301,3 +301,87 @@ describe("layer-2 self-echo — isRelevantWithHome + createFilter (M5)", () => {
     expect(kept.map((e) => e.text)).toEqual(["hi", "channel chatter"]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Admin-wire-reply suppression — regression for the production incident
+// where SIERRA Mission Outpost's "OK" admin ACK leaked into the contact
+// stream, fired a coalesced turn, and the agent cross-wired the DM
+// confirmation back to the original operator.
+// ---------------------------------------------------------------------------
+
+describe("admin-wire-reply suppression — isRelevant drops device ACK shapes", () => {
+  const adminAckCases: { name: string; text: string }[] = [
+    { name: "exact 'OK'", text: "OK" },
+    { name: "lowercase 'ok'", text: "ok" },
+    { name: "mixed-case 'Ok'", text: "Ok" },
+    { name: "padded ' OK '", text: " OK " },
+    { name: "ERR prefix bare", text: "ERR:" },
+    { name: "ERR prefix with detail", text: "ERR: bad state" },
+    { name: "ERR lowercase prefix", text: "err: foo" },
+  ];
+
+  it.each(adminAckCases)("drops contact event with text=%s", ({ text }) => {
+    const event = evt({
+      kind: "contact",
+      decryptVerified: true,
+      direction: "in",
+      sender: "dc2bd827c96d",
+      text,
+    });
+    expect(isRelevant(event)).toBe(false);
+  });
+
+  const humanCases: { name: string; text: string }[] = [
+    { name: "'OK got it'", text: "OK got it" },
+    { name: "'ok thanks'", text: "ok thanks" },
+    { name: "'OK?'", text: "OK?" },
+    { name: "'OKra is great'", text: "OKra is great" },
+    { name: "ordinary DM", text: "is the home node ok?" },
+    { name: "errand mention", text: "running an errand" },
+  ];
+
+  it.each(humanCases)(
+    "keeps contact event with human-shaped text=%s",
+    ({ text }) => {
+      const event = evt({
+        kind: "contact",
+        decryptVerified: true,
+        direction: "in",
+        sender: "abcdef123456",
+        text,
+      });
+      expect(isRelevant(event)).toBe(true);
+    },
+  );
+
+  it("only filters contact-kind events (channel posts of 'OK' are kept)", () => {
+    // The leak is companion-protocol-specific to admin replies, which
+    // arrive as `kind: "contact"`. A channel post that happens to be
+    // "OK" is a human posting; don't drop it.
+    const channelOk = evt({
+      kind: "channel",
+      decryptVerified: true,
+      direction: "in",
+      channelIdx: 0,
+      text: "OK",
+    });
+    expect(isRelevant(channelOk)).toBe(true);
+  });
+
+  it("empty / whitespace-only / undefined text is not specifically dropped by this rule", () => {
+    // It still gets dropped by other layers, but `isLikelyAdminWireReply`
+    // itself returns false on empty text — proves the filter doesn't
+    // false-positive on no-text events.
+    const empty = evt({
+      kind: "contact",
+      decryptVerified: true,
+      direction: "in",
+      sender: "abc",
+      text: "",
+    });
+    // Empty-string text isn't OK-shaped; the relevance result is true
+    // (it passes structural relevance — only the upper layers drop
+    // text-empty events).
+    expect(isRelevant(empty)).toBe(true);
+  });
+});

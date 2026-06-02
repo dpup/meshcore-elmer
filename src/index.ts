@@ -677,6 +677,12 @@ export async function main(): Promise<BootHandles> {
   // in the Managed Agents API event stream, not on the mesh). Log it
   // loud so the regression is visible to operators in real time.
   let turnHadSuccessfulSend = false;
+  // Set of `target` strings the agent has successfully sent to via
+  // `send_mesh_message` in the current turn. Used to enforce the
+  // reply-target invariant on contact (DM) turns — at least one send
+  // must have gone to the turn's sender. Reset per turn just like
+  // `turnHadSuccessfulSend`.
+  const turnSendTargets: Set<string> = new Set();
 
   // Observability: one stderr line per outcome (`reply`/`ignore`/`hold` +
   // the agent's reason). This is the most useful single signal when
@@ -695,6 +701,7 @@ export async function main(): Promise<BootHandles> {
     // start; this covers the autonomous-turn path (which does not fire
     // onTurnFired) and is belt-and-braces for the coalesced path.
     turnHadSuccessfulSend = false;
+    turnSendTargets.clear();
     logger.event("turn", {
       outcome: outcome.decision,
       reason: outcome.reason,
@@ -742,6 +749,11 @@ export async function main(): Promise<BootHandles> {
     // here lets `handleReportOutcome` read it without coupling the
     // M3 facade module to the bridge's runtime state.
     turnHadSuccessfulSend: () => turnHadSuccessfulSend,
+    // Reply-target invariant: on a DM turn, the agent's send must
+    // target the DM's sender. The set is maintained in onToolResult
+    // (each successful send_mesh_message adds its `target` here, raw
+    // string). Wrapped in a closure for the same coupling reasons.
+    turnReplyTargets: () => turnSendTargets,
   });
 
   // M8: durable audit sink — one JSON line per record to **stderr** (stdout
@@ -1078,6 +1090,7 @@ export async function main(): Promise<BootHandles> {
     // fresh.
     onTurnFired: ({ threadKey, eventCount, isPriority }) => {
       turnHadSuccessfulSend = false;
+      turnSendTargets.clear();
       logger.event("window", {
         thread: threadKey,
         events: eventCount,
@@ -1117,6 +1130,14 @@ export async function main(): Promise<BootHandles> {
         !result.content.startsWith("error:")
       ) {
         turnHadSuccessfulSend = true;
+        // Record the raw `target` for the reply-target invariant gate.
+        // Store as-given (could be a display name, a hex prefix, or a
+        // `#<idx>` channel ref); the matcher in `handleReportOutcome`
+        // normalizes both sides at check time.
+        const target = (input as { target?: unknown } | null)?.target;
+        if (typeof target === "string" && target.trim() !== "") {
+          turnSendTargets.add(target.trim());
+        }
       }
       const fields = toolResultFields(name, input, result, refractoryBlocked);
       if (fields !== undefined) logger.event("tool", fields);

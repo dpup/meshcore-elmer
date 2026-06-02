@@ -357,6 +357,31 @@ export interface CreateToolsInputs {
    * coalescer + bridge wire-up).
    */
   turnHadSuccessfulSend?: () => boolean;
+  /**
+   * Returns the set of `target` strings the agent has successfully sent
+   * to via `send_mesh_message` in the current turn (non-error, non-
+   * refractory-blocked). Used by `report_outcome` to **enforce the
+   * reply-target invariant** on contact (DM) turns: if the agent
+   * reports `decision: "reply"` on a DM turn, at least one of those
+   * successful sends must have targeted the DM's sender (the
+   * `ctx.contactKey`). Without this guard the agent can silently cross
+   * wires — observed in a production incident where a device admin-
+   * reply leaked as a DM turn, the agent assumed it was follow-up
+   * context for the prior operator request, and re-sent the same
+   * confirmation to the original operator (who got the message twice).
+   *
+   * Match is case-insensitive bidirectional prefix: either the target
+   * starts with the contact key or the contact key starts with the
+   * target (mirroring the existing operator-pubkey matcher).
+   *
+   * The bridge maintains the set in `src/index.ts` via the coalescer's
+   * `onToolResult` hook; this callback exposes a read to the tool
+   * handler without coupling them. Optional so tests omit it; absent ⇒
+   * the invariant is not enforced (legacy behavior, kept for unit
+   * tests of the facade that don't construct a full coalescer +
+   * bridge wire-up).
+   */
+  turnReplyTargets?: () => ReadonlySet<string>;
 }
 
 /** The shape {@link createTools} returns — the registry + dispatcher pair. */
@@ -427,7 +452,9 @@ export function createTools(inputs: CreateToolsInputs): CreatedTools {
           return await handleReportOutcome(
             inputs.recordOutcome,
             input,
+            ctx,
             inputs.turnHadSuccessfulSend,
+            inputs.turnReplyTargets,
           );
         default:
           return errorResult(
@@ -962,7 +989,9 @@ function deriveHashtagChannelKey(prefixedName: string): string {
 async function handleReportOutcome(
   recordOutcome: CreateToolsInputs["recordOutcome"],
   input: unknown,
+  ctx: TurnContext,
   turnHadSuccessfulSend: CreateToolsInputs["turnHadSuccessfulSend"],
+  turnReplyTargets: CreateToolsInputs["turnReplyTargets"],
 ): Promise<ToolResult> {
   const parsed = parseReportOutcomeInput(input);
   if (parsed.error !== undefined) return errorResult(parsed.error);
@@ -982,12 +1011,80 @@ async function handleReportOutcome(
         "instead.",
     );
   }
+  // Reply-target guard for contact (DM) turns: the agent must have
+  // sent to the DM's sender. Catches the "device admin-reply leaked as
+  // a DM turn → agent cross-wired and re-sent to the previous DM
+  // sender" failure mode. Channel turns are not gated here — operators
+  // on a shared channel can legitimately get DM'd back in some flows.
+  if (
+    parsed.decision === "reply" &&
+    ctx.kind === "contact" &&
+    ctx.contactKey !== undefined &&
+    ctx.contactKey !== "" &&
+    turnReplyTargets !== undefined
+  ) {
+    const targets = turnReplyTargets();
+    if (!targetsMatchContact(targets, ctx.contactKey)) {
+      const sentTo = Array.from(targets).join(", ") || "(none)";
+      return errorResult(
+        "cannot report decision='reply' — no send_mesh_message in this " +
+          "turn targeted the DM sender. The current turn is a DM from " +
+          `${ctx.contactKey}, but your sends went to: ${sentTo}. ` +
+          "Either (a) call send_mesh_message with " +
+          `target: "${ctx.contactKey}" (or the sender's display name), ` +
+          "then re-call report_outcome with decision='reply', OR " +
+          "(b) if the DM doesn't warrant a reply (device echo, " +
+          "automated ack, off-topic), use decision='ignore' instead.",
+      );
+    }
+  }
   const outcome: TurnOutcome = {
     decision: parsed.decision,
     reason: parsed.reason,
   };
   await recordOutcome(outcome);
   return { content: "ok", outcome };
+}
+
+/**
+ * Reply-target match for a DM turn. The agent's send target is whatever
+ * string it passed (display name OR hex prefix); `ctx.contactKey` is
+ * the hex pubkey prefix the device emitted. Either may be a prefix of
+ * the other, and matching is case-insensitive after trimming — same
+ * shape the operator-pubkey allowlist matcher uses.
+ *
+ * A display-name target (e.g. `"alice"`) is also accepted when it
+ * appears in the send set; we cannot cheaply verify it resolves to the
+ * same contact as `contactKey` here without a roster lookup, so we
+ * accept it on the principle that the send target itself was
+ * resolvable by `meshcore-mcp` (the send wouldn't have succeeded
+ * otherwise) and a deliberate-but-wrong target is a separate problem
+ * the audit log will surface. The structural failure mode this guard
+ * catches — an agent that didn't even *try* to send to the DM sender
+ * — needs only this looser check.
+ */
+function targetsMatchContact(
+  targets: ReadonlySet<string>,
+  contactKey: string,
+): boolean {
+  const keyLc = contactKey.trim().toLowerCase();
+  if (keyLc === "") return false;
+  for (const raw of targets) {
+    const t = raw.trim().toLowerCase();
+    if (t === "") continue;
+    // Hex prefix bidirectional match (operator-pubkey style).
+    if (/^[0-9a-f]+$/.test(t)) {
+      if (t.startsWith(keyLc) || keyLc.startsWith(t)) return true;
+      continue;
+    }
+    // Non-hex target — almost certainly a display name. Accept it; the
+    // send succeeded so meshcore-mcp resolved it to a contact. We can't
+    // cheaply prove it's the SAME contact as contactKey, but a wrong-
+    // display-name send is a different failure mode (audit-grep-able)
+    // than the cross-wired-target this guard exists for.
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

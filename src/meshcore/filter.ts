@@ -62,7 +62,43 @@ const RELEVANT_KINDS: ReadonlySet<TrafficKind> = new Set<TrafficKind>([
 export function isRelevant(event: TrafficEvent): boolean {
   if (event.direction === "out") return false;
   if (!event.decryptVerified) return false;
-  return RELEVANT_KINDS.has(event.kind);
+  if (!RELEVANT_KINDS.has(event.kind)) return false;
+  if (isLikelyAdminWireReply(event)) return false;
+  return true;
+}
+
+/**
+ * Detect wire-protocol admin-reply shapes that leak into the inbound
+ * contact stream. When the bridge runs an `admin` command against a
+ * remote node, the device sends a short text reply back over the mesh
+ * (`"OK"` on success, `"ERR: …"` on a device-side refusal). The
+ * companion protocol delivers that reply as the admin tool's structured
+ * result (good), but also emits it as a normal inbound `contact` event
+ * (bad — it then looks like a regular DM, fires a coalesced turn, and
+ * the agent reasons over it as if a human just texted "OK").
+ *
+ * Filtering by content shape: a contact event whose text is **exactly**
+ * `OK` (case-insensitive, trimmed) or **starts with** `ERR:` is dropped
+ * here, before the bridge ingestion forwards it to the event log /
+ * coalescer. The cost of a false positive is bounded — humans rarely
+ * DM a bot with a bare-`"OK"` token, and `ERR:` is firmly wire-shaped.
+ * The cost of a false negative was observed in production (an admin
+ * `OK` triggered a spurious turn that ended up with the agent
+ * mis-sending a duplicate confirmation to the original operator).
+ *
+ * Stateless on purpose — correlating against a recent admin command's
+ * target node would require a name⇄pubkey resolution + a TTL store,
+ * which the content-shape filter avoids entirely.
+ */
+function isLikelyAdminWireReply(event: TrafficEvent): boolean {
+  if (event.kind !== "contact") return false;
+  const text = event.text;
+  if (text === undefined) return false;
+  const trimmed = text.trim();
+  if (trimmed === "") return false;
+  if (/^ok$/i.test(trimmed)) return true;
+  if (/^err:/i.test(trimmed)) return true;
+  return false;
 }
 
 /**

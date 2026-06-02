@@ -764,4 +764,186 @@ describe("createTools executor — focused per-tool unit tests (M3)", () => {
       ]);
     });
   });
+
+  describe("reply-target invariant gate (DM turns)", () => {
+    /**
+     * Regression for the production cross-wiring bug: a device admin-
+     * reply ("OK" from SIERRA Mission Outpost) leaked into the contact
+     * stream as a DM turn. The agent assumed the DM was follow-up
+     * context for the prior operator request and sent the same
+     * confirmation back to the original operator (NOT the dc2bd827
+     * sender). Reply→send only checked "did a send happen"; this gate
+     * adds "did a send go to the current turn's sender" for DM turns.
+     */
+    const dmCtx: TurnContext = {
+      kind: "contact",
+      contactKey: "dc2bd827c96d", // simulated remote node pubkey prefix
+      decryptVerified: true,
+    };
+
+    it("rejects reply on a DM turn when no send_mesh_message targeted the DM's sender", async () => {
+      // Agent sent to someone ELSE (the cross-wired case).
+      const sentTo = new Set<string>(["f675a8f2c54b"]);
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+        turnHadSuccessfulSend: () => true,
+        turnReplyTargets: () => sentTo,
+        homeNodeName: "test-home",
+      });
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "thought the DM was follow-up" },
+        dmCtx,
+      );
+      expect(result.content).toMatch(/^error:/);
+      expect(result.content).toContain("no send_mesh_message");
+      expect(result.content).toContain("targeted the DM sender");
+      // Names the actual sender so the agent can correct.
+      expect(result.content).toContain("dc2bd827c96d");
+      // Lists where it sent so the agent can see the cross-wiring.
+      expect(result.content).toContain("f675a8f2c54b");
+      // Suggests both correction paths.
+      expect(result.content).toMatch(/ignore|send_mesh_message/);
+      // Outcome MUST NOT be recorded — same shape as the reply→send gate.
+      expect(result.outcome).toBeUndefined();
+      expect(recorded).toEqual([]);
+    });
+
+    it("allows reply when one send targeted the DM sender (hex prefix match)", async () => {
+      // Agent sent to the actual DM sender + also to another contact.
+      const sentTo = new Set<string>(["f675a8f2c54b", "dc2bd827c96d"]);
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: (o) => {
+          recorded.push(o);
+        },
+        turnHadSuccessfulSend: () => true,
+        turnReplyTargets: () => sentTo,
+        homeNodeName: "test-home",
+      });
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "answered the DM" },
+        dmCtx,
+      );
+      expect(result.content).toBe("ok");
+      expect(recorded).toEqual([
+        { decision: "reply", reason: "answered the DM" },
+      ]);
+    });
+
+    it("accepts a hex prefix shorter than contactKey (bidirectional match)", async () => {
+      // ctx.contactKey is the full prefix; agent might have sent to a
+      // shorter prefix. Real-world example: contactKey "abc123def456"
+      // and the agent sent to "abc123" (still resolves to same contact).
+      const sentTo = new Set<string>(["dc2bd827"]); // shorter than ctx
+      const recorded: TurnOutcome[] = [];
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+        turnHadSuccessfulSend: () => true,
+        turnReplyTargets: () => sentTo,
+        homeNodeName: "test-home",
+      });
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "ok" },
+        dmCtx,
+      );
+      expect(result.content).toBe("ok");
+      void recorded;
+    });
+
+    it("accepts a non-hex target (display name); presumed resolvable", async () => {
+      // A display-name send (`target: "alice"`) is accepted on faith —
+      // the bridge can't cheaply prove it resolves to the same contact
+      // as contactKey here, and a wrong-display-name send is a
+      // different failure mode (audit-grep-able). What this gate
+      // catches is the structural "didn't even try to reply to the
+      // sender" pattern.
+      const sentTo = new Set<string>(["alice"]);
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+        turnHadSuccessfulSend: () => true,
+        turnReplyTargets: () => sentTo,
+        homeNodeName: "test-home",
+      });
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "replied to alice by name" },
+        dmCtx,
+      );
+      expect(result.content).toBe("ok");
+    });
+
+    it("does NOT gate channel turns (operators on channels may be DM'd legitimately)", async () => {
+      // ctx.kind="channel"; ctx.contactKey is undefined. The reply-
+      // target invariant only applies to contact turns.
+      const sentTo = new Set<string>(["someone_else"]);
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+        turnHadSuccessfulSend: () => true,
+        turnReplyTargets: () => sentTo,
+        homeNodeName: "test-home",
+      });
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "channel reply" },
+        channelCtx,
+      );
+      expect(result.content).toBe("ok");
+    });
+
+    it("does NOT gate when turnReplyTargets callback is omitted (legacy / M3 unit tests)", async () => {
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+        turnHadSuccessfulSend: () => true,
+        homeNodeName: "test-home",
+      });
+      const result = await executor(
+        "report_outcome",
+        { decision: "reply", reason: "no gate wired" },
+        dmCtx,
+      );
+      expect(result.content).toBe("ok");
+    });
+
+    it("does NOT gate ignore/hold decisions on DM turns regardless of targets", async () => {
+      const sentTo = new Set<string>(); // no sends at all
+      const { executor } = createTools({
+        mcp: unreachableMcp(),
+        eventLog: new EventLog(new FakeClock()),
+        recordOutcome: () => undefined,
+        turnHadSuccessfulSend: () => false,
+        turnReplyTargets: () => sentTo,
+        homeNodeName: "test-home",
+      });
+      const ignoreR = await executor(
+        "report_outcome",
+        { decision: "ignore", reason: "nothing to say" },
+        dmCtx,
+      );
+      expect(ignoreR.content).toBe("ok");
+      const holdR = await executor(
+        "report_outcome",
+        { decision: "hold", reason: "wait for more" },
+        dmCtx,
+      );
+      expect(holdR.content).toBe("ok");
+    });
+  });
 });
