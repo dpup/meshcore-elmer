@@ -23,3 +23,13 @@ package-lock.json
 # the bridge reattaches with across restarts. Operator-readable JSON.
 .elmer-state.json
 .elmer-state.*.json
+
+# Supervisor's log + control directories (see `scripts/supervisor.ts`).
+# The supervisor tees the child's stderr into `.logs/elmer.log` and
+# rotates per restart; `.elmer-control/` carries the restart touchfile
+# + heartbeat state. Both are local to a running supervisor; never
+# commit. `*.log` above also covers `.logs/*.log`, but the directories
+# themselves are listed explicitly so a stray empty dir doesn't sneak
+# into `git status`.
+.logs/
+.elmer-control/

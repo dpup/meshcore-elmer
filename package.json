@@ -29,7 +29,9 @@
     "clean": "rm -rf dist",
     "lint": "eslint .",
     "dev": "bun src/index.ts",
-    "dev:fresh": "rm -f .elmer-state.json && env -u ELMER_AGENT_ID -u ELMER_ENVIRONMENT_ID -u ELMER_SESSION_ID bun src/index.ts"
+    "dev:fresh": "rm -f .elmer-state.json && env -u ELMER_AGENT_ID -u ELMER_ENVIRONMENT_ID -u ELMER_SESSION_ID bun src/index.ts",
+    "watch": "bun scripts/supervisor.ts",
+    "watch:fresh": "ELMER_FRESH_ON_FIRST_BOOT=true bun scripts/supervisor.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.100.1",
