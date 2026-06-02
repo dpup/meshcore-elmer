@@ -186,11 +186,24 @@ const REDACTED = "[redacted: secret command]";
 
 /**
  * Bridge-side commands the audit knows are safe to log unredacted — i.e.
- * commands whose `params` and `resultSummary` carry no credential. These
- * are the bridge's own facade tools that the gate intercepts (currently
- * just `admin_command` itself — which delegates secret-ness to the
- * `ADMIN_COMMANDS` registry via its `command` field — and the
- * `"unknown"`/empty-string command names produced by the reject paths).
+ * commands whose `params` and `resultSummary` carry no credential.
+ *
+ * Two groups:
+ *
+ * 1. The bridge's own facade tools that the gate intercepts (`admin_command`
+ *    itself, which delegates secret-ness to the `ADMIN_COMMANDS` registry
+ *    via its `command` field — and the `""` / unknown command names
+ *    produced by the reject paths).
+ *
+ * 2. Home-only `home_admin` actions (PRD §8.5 split) whose `params` are
+ *    public — contact pubkeys, channel names, path bytes, boolean flags.
+ *    They have no analog in the remote `ADMIN_COMMANDS` registry, so a
+ *    name lookup misses; without this opt-out they'd be redacted by
+ *    default and the audit log would lose the actual params the
+ *    operator wants to see.
+ *
+ *    **Not** in this list (intentionally redacted):
+ *    - `join-channel` — params carry the 32-hex channel secret.
  *
  * Default-deny: any name not in this set AND not in `ADMIN_COMMANDS` has
  * its `params` / `resultSummary` redacted. The list is short and
@@ -199,6 +212,15 @@ const REDACTED = "[redacted: secret command]";
 const KNOWN_NON_SECRET_COMMANDS: ReadonlySet<string> = new Set([
   "admin_command",
   "",
+  // home-only `home_admin` actions whose params are public (PRD §8.5).
+  "join-hashtag-channel",
+  "import-contact",
+  "remove-contact",
+  "share-contact",
+  "reset-path",
+  "set-auto-add-contacts",
+  "set-contact-path",
+  "export-contact",
 ]);
 
 /**

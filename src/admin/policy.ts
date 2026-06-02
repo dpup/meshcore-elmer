@@ -79,23 +79,17 @@ export const CONSERVATIVE_HOME_DEFAULT = CONSERVATIVE_DEFAULT;
 /**
  * The §8 per-node policy lookup the {@link decide} gate consults.
  *
- * - `required(targetNode, tier)` — what authority is required to run this
- *   `tier` against `targetNode`. Fails closed (`"never"`) for an unspecified
- *   tier on an allowlisted node and for any non-allowlisted target.
- * - `isAllowlisted(targetNode)` — whether a node is reachable by admin at
- *   all. The home node is always allowlisted; remote nodes only via config.
+ * `required(targetNode, tier)` — what authority is required to run this
+ * `tier` against `targetNode`. Every node is implicitly reachable; per-tier
+ * values from `required` decide what authority each call needs, falling
+ * back to the conservative default for nodes the operator did not pin.
  */
 export interface AdminPolicy {
   /**
-   * The §8.6 required-authority for `(targetNode, tier)`. Returns `"never"`
-   * for a non-allowlisted target or an unspecified tier (fail-closed).
+   * The §8.6 required-authority for `(targetNode, tier)`. Returns the
+   * conservative default for nodes not pinned in `adminPolicy`.
    */
   required(targetNode: string, tier: RiskTier): Authority;
-  /**
-   * `true` iff `targetNode` is allowlisted (the home node or a key of
-   * `adminPolicy`). The home node is always allowlisted.
-   */
-  isAllowlisted(targetNode?: string): boolean;
 }
 
 /** Inputs to {@link createAdminPolicy}. */
@@ -162,13 +156,6 @@ export function createAdminPolicy(inputs: AdminPolicyInputs): AdminPolicy {
       // pinning specific tiers in `adminPolicy`.
       const tierValue = entry?.[tier] ?? CONSERVATIVE_DEFAULT[tier];
       return tierValue;
-    },
-    isAllowlisted(): boolean {
-      // Implicit allowlist — every node is reachable; the per-tier
-      // `required` value is what gates each call. Kept for interface
-      // stability with `withAdminAuthz`'s pipeline; consider removing
-      // in a future cleanup.
-      return true;
     },
   };
 }

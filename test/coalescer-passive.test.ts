@@ -42,7 +42,6 @@ function makeFakeSession(outcome?: TurnOutcome): {
       turns.push({ userMessage, ctx });
       return {
         outcome: outcome ?? { decision: "ignore", reason: "test" },
-        text: [],
       };
     },
   };

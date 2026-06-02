@@ -1,7 +1,16 @@
 # Operator authority by DM — PRD §8.4 extended
 
-**Status:** Phase 1 shipped · Phase 2 deferred, blocked on `@dpup/meshcore-mcp`
+**Status:** Phase 1 shipped (operator-DM authority) · Phase 2 shipped (`remote_credential` for the password cache); the tool layout below references pre-refactor names.
 **Companion to:** [PRD v0.8 (§8 Remote node administration)](./2026-05-26-initial-prd.md)
+
+> [!IMPORTANT]
+> **Tool-name drift.** This document refers to a pre-refactor surface
+> (`admin_command`, `join_channel`, `set_node_password`). The shipped
+> tools are `home_admin` / `remote_admin` (the admin verb routes through
+> these), `home_admin` action `join-channel`, and `remote_credential`
+> (the bridge-local password cache). The authority model itself —
+> `operator-dm` and `admin-channel` paths converging on the same per-node
+> tier policy — is unchanged. See `src/admin/authz.ts` and `src/agent/tools.ts`.
 
 A second path to **operator authority** alongside the §8.4 admin channel. The
 admin channel grants authority by *membership* (anyone with the channel secret);

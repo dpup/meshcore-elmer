@@ -111,10 +111,13 @@ export async function ensureAgent(
   inputs: EnsureAgentInputs,
 ): Promise<string> {
   if (inputs.agentId !== undefined) {
-    // TODO(M5/M9): fingerprint `inputs.system` + `inputs.tools` and bump the
-    // agent version via `beta.agents.versions.create` when the fingerprint
-    // diverges from the retrieved agent. See the drift caveat above.
+    // TODO(M9): bump the agent version via `beta.agents.versions.create`
+    // when a drift is detected, rather than just warning. The warnings
+    // below cover prompt + tool registry + toolset presence; the operator
+    // chooses whether to mint fresh (`bun run dev:fresh`) or pin the old
+    // agent intentionally.
     const existing = await client.beta.agents.retrieve(inputs.agentId);
+    warnOnPromptDrift(existing, inputs.system, inputs.logger);
     warnOnToolDrift(
       existing,
       inputs.tools,
@@ -173,6 +176,42 @@ function logBootstrap(logger: Logger | undefined, msg: string): void {
     return;
   }
   process.stderr.write(`meshcore-elmer: ${msg}\n`);
+}
+
+/**
+ * Compare the retrieved agent's server-side system prompt against the
+ * bridge's current `inputs.system` and log one stderr warning when they
+ * differ. Like {@link warnOnToolDrift}, this is **informational, not
+ * fail-closed** — the operator may have pinned the old agent intentionally.
+ *
+ * The retrieved-agent shape varies across SDK versions; we read `system`
+ * defensively and treat a missing/non-string field as "no comparison
+ * possible." When the operator boots without a local `system` prompt
+ * (`inputs.system === undefined`), we have nothing to compare against and
+ * stay silent.
+ */
+function warnOnPromptDrift(
+  existingAgent: unknown,
+  localSystem: string | undefined,
+  logger: Logger | undefined,
+): void {
+  if (localSystem === undefined) return;
+  const remoteSystem = (existingAgent as { system?: unknown }).system;
+  if (typeof remoteSystem !== "string") return;
+  if (remoteSystem === localSystem) return;
+  const agentId = (existingAgent as { id?: unknown }).id;
+  const idLabel = typeof agentId === "string" ? agentId : "(unknown)";
+  const message =
+    `agent ${idLabel} system prompt drifts from this bridge build ` +
+    `(local=${localSystem.length} chars, remote=${remoteSystem.length} chars). ` +
+    "To mint a fresh agent (old session's network memory will be lost): " +
+    "`bun run dev:fresh` (or manually: unset ELMER_AGENT_ID && " +
+    "rm .elmer-state.json && bun run dev)";
+  if (logger !== undefined) {
+    logger.warn(message);
+    return;
+  }
+  process.stderr.write(`meshcore-elmer: WARNING — ${message}\n`);
 }
 
 /**

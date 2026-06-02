@@ -119,7 +119,7 @@ describe("home_admin action=join-channel gate — PRD §8.4 extended (operator-D
       "home_admin",
       {
         action: "join-channel",
-        params: { name: "SIERRA", secret: SECRET_VALID },
+        params: { name: "SIERRA", secret: SECRET_VALID, index: 1 },
       },
       ctx,
     );
@@ -156,7 +156,7 @@ describe("home_admin action=join-channel gate — PRD §8.4 extended (operator-D
       "home_admin",
       {
         action: "join-channel",
-        params: { name: "SIERRA", secret: SECRET_VALID },
+        params: { name: "SIERRA", secret: SECRET_VALID, index: 1 },
       },
       ctx,
     );
@@ -265,7 +265,7 @@ describe("home_admin action=join-channel gate — PRD §8.4 extended (operator-D
       "home_admin",
       {
         action: "join-channel",
-        params: { name: "SIERRA", secret: SECRET_VALID },
+        params: { name: "SIERRA", secret: SECRET_VALID, index: 1 },
       },
       ctx,
     );
@@ -297,7 +297,7 @@ describe("home_admin action=join-channel gate — PRD §8.4 extended (operator-D
       "home_admin",
       {
         action: "join-channel",
-        params: { name: "SIERRA", secret: SECRET_VALID },
+        params: { name: "SIERRA", secret: SECRET_VALID, index: 1 },
       },
       ctx,
     );
@@ -312,7 +312,7 @@ describe("home_admin action=join-channel gate — PRD §8.4 extended (operator-D
       "home_admin",
       {
         action: "join-channel",
-        params: { name: "SIERRA", secret: SECRET_VALID },
+        params: { name: "SIERRA", secret: SECRET_VALID, index: 1 },
       },
       ctx,
     );

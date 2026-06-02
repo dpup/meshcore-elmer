@@ -140,16 +140,12 @@ export type ToolExecutor = (
 
 /**
  * The result of running one turn (PRD §9.3): the agent's `report_outcome`
- * decision (or `null` if the turn ended without one — a degenerate path the
- * bridge logs but recovers from) and any free-form text content the agent
- * produced for surfacing to operators. The `text` array is per-turn; ordering
- * is the order the agent emitted them.
+ * decision, or `null` if the turn ended without one — a degenerate path the
+ * bridge logs but recovers from.
  */
 export interface TurnResult {
   /** The `report_outcome` payload, or `null` if the turn ended without one. */
   outcome: TurnOutcome | null;
-  /** Free-form agent messages from the turn, in emission order. */
-  text: string[];
 }
 
 /**

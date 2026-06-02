@@ -322,10 +322,9 @@ const handleRemoteAdmin: GatedToolHandler = async (gate) => {
   const tier: RiskTier = tierOf(command) ?? "read";
 
   // ---- steps 2-4: authority + policy + decide ----------------------------
-  // Every node is implicitly reachable (`policy.isAllowlisted` returns
-  // true for any non-empty name); per-tier values from `policy.required`
-  // — backed by the conservative default for nodes the operator did not
-  // pin — decide what authority each call needs.
+  // Every node is implicitly reachable; per-tier values from
+  // `policy.required` — backed by the conservative default for nodes the
+  // operator did not pin — decide what authority each call needs.
   const resolved = resolveTurnAuthority(ctx, resolveOpts);
   const requiredAuthority = inputs.policy.required(node, tier);
   const baseRec = {
@@ -441,6 +440,12 @@ const handleHomeAdmin: GatedToolHandler = async (gate) => {
   // malformed-or-hostile operator DM cannot lock the bridge out of admin
   // authority by clobbering the admin-channel slot. Migrated from the
   // pre-refactor `makeChannelJoinGate`.
+  //
+  // When the admin channel is resolved, an `index`-less join lets the
+  // device auto-assign — and if the admin slot is ever free (e.g. it was
+  // dropped by an earlier delete-channel), the device can quietly land
+  // the new channel in that slot. Require an explicit `index` so the
+  // exact-match guard below has something to check.
   if (
     (action === "join-channel" || action === "join-hashtag-channel") &&
     inputs.adminChannelIdx !== undefined &&
@@ -448,6 +453,20 @@ const handleHomeAdmin: GatedToolHandler = async (gate) => {
     params !== null
   ) {
     const idx = (params as { index?: unknown }).index;
+    if (idx === undefined) {
+      const reason =
+        `${action} rejected: an explicit \`index\` is required when the ` +
+        `admin channel is resolved (slot ${inputs.adminChannelIdx}) — ` +
+        `the bridge cannot otherwise verify the device's auto-assigned ` +
+        `slot won't overwrite admin authority`;
+      safeAudit(inputs, {
+        ...baseRec,
+        decision: "rejected",
+        rejectReason: reason,
+        outcome: "rejected",
+      });
+      return errorResult(reason);
+    }
     if (typeof idx === "number" && idx === inputs.adminChannelIdx) {
       const reason =
         `${action} rejected: cannot overwrite the admin channel slot ` +

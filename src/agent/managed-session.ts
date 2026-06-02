@@ -286,7 +286,6 @@ export class ManagedAgentSession implements AgentSession {
     //    runner posts the returned content back as `user.custom_tool_result`.
     //    The closure captures the per-turn ctx + executor + outcome ref.
     const captured: { outcome: TurnOutcome | null } = { outcome: null };
-    const text: string[] = [];
 
     const runnerTools: RunnableToolEntry[] = this.tools.map((def) =>
       buildRunnerEntry(def, ctx, executor, captured),
@@ -343,7 +342,7 @@ export class ManagedAgentSession implements AgentSession {
       }
     }
 
-    return { outcome: captured.outcome, text };
+    return { outcome: captured.outcome };
   }
 }
 

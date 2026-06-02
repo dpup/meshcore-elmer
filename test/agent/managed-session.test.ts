@@ -217,9 +217,7 @@ describe("ManagedAgentSession — wired against a fake SDK client (M2)", () => {
     });
 
     // (d) `runTurn` resolved cleanly — the assertion above implicitly proves
-    //     this. The `text` array is empty at M2 (no `agent.message` plumbing
-    //     yet; the M5 prompt work adds it).
-    expect(result.text).toEqual([]);
+    //     this.
   });
 
   it("captures the report_outcome input even when the registry registers report_outcome explicitly", async () => {

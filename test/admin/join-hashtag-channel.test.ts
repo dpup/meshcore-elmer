@@ -129,7 +129,7 @@ describe("home_admin action=join-hashtag-channel — public-channel key derivati
       "home_admin",
       {
         action: "join-hashtag-channel",
-        params: { name: "bayarea" },
+        params: { name: "bayarea", index: 1 },
       },
       ctx,
     );
@@ -160,7 +160,7 @@ describe("home_admin action=join-hashtag-channel — public-channel key derivati
       "home_admin",
       {
         action: "join-hashtag-channel",
-        params: { name: "#Europe" },
+        params: { name: "#Europe", index: 1 },
       },
       ctx,
     );
@@ -207,6 +207,33 @@ describe("home_admin action=join-hashtag-channel — public-channel key derivati
     });
   });
 
+  it("REJECTS join with no `index` when the admin channel is resolved", async () => {
+    wired = await wireProductionStack([OPERATOR_KEY]);
+    const ctx: TurnContext = {
+      kind: "contact",
+      contactKey: OPERATOR_KEY,
+      decryptVerified: true,
+    };
+    const result = await wired.guardedExecutor(
+      "home_admin",
+      {
+        action: "join-hashtag-channel",
+        params: { name: "bayarea" },
+      },
+      ctx,
+    );
+    expect(result.content).toMatch(/explicit `index` is required/);
+    const sets = wired.harness.sim.commandLog.filter(
+      (c) => c.method === "addChannel" || c.method === "setChannel",
+    );
+    expect(sets).toHaveLength(0);
+    expect(wired.audit[0]).toMatchObject({
+      command: "join-hashtag-channel",
+      decision: "rejected",
+      outcome: "rejected",
+    });
+  });
+
   it("REJECTS double-`#` names with an actionable parse error", async () => {
     wired = await wireProductionStack([OPERATOR_KEY]);
     const ctx: TurnContext = {
@@ -218,7 +245,7 @@ describe("home_admin action=join-hashtag-channel — public-channel key derivati
       "home_admin",
       {
         action: "join-hashtag-channel",
-        params: { name: "##bayarea" },
+        params: { name: "##bayarea", index: 1 },
       },
       ctx,
     );
@@ -237,7 +264,7 @@ describe("home_admin action=join-hashtag-channel — public-channel key derivati
       "home_admin",
       {
         action: "join-hashtag-channel",
-        params: { name: "bayarea" },
+        params: { name: "bayarea", index: 1 },
       },
       ctx,
     );

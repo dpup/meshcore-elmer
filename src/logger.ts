@@ -213,12 +213,15 @@ export function createLogger(inputs: CreateLoggerInputs): Logger {
     },
     audit(record) {
       if (format === "json") {
+        // Spread the record first so the envelope's `ts` / `source` /
+        // `level` win — admin audit records carry their own epoch-ms
+        // `ts` field, which would otherwise clobber the ISO envelope ts.
         sink(
           JSON.stringify({
+            ...record,
             ts: ts(),
             source: AUDIT_SOURCE,
             level: "info",
-            ...record,
           }),
         );
         return;

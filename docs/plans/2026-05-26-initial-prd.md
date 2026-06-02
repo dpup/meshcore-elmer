@@ -1,7 +1,7 @@
 # meshcore-elmer — MeshCore Node Administrator Agent
 
 **Design doc · v0.8**
-**Status:** Ready for implementation
+**Status:** Historical — design intent captured before implementation. Milestones M0–M8 have shipped; specific shapes evolved during implementation. Treat code as authoritative when this document disagrees with it.
 **Audience:** Coding agent (Claude Code) implementing the new `meshcore-elmer` project.
 
 > **v0.8 — reconciled against the built prerequisites.** `@dpup/meshcore-ts`,
@@ -15,6 +15,30 @@
 > **Claude Managed Agents** (Appendix A's Hermes variant is retained as a
 > documented, un-built alternative). The companion execution plan
 > (`2026-05-29-execution-plan.md`) turns this into a buildable sequence.
+
+> [!IMPORTANT]
+> **Drift vs. shipped code.** As of 2026-06, the following sections describe
+> intent that the implementation refined:
+>
+> - **§7 (tool surface)** ships as **10 tools** scope-split into home /
+>   remote / mesh — `home_status` · `home_contacts` · `home_channels` ·
+>   `home_admin` · `remote_status` · `remote_admin` · `remote_credential` ·
+>   `send_mesh_message` · `recent_activity` · `report_outcome`. Channel slot
+>   management (`set_channel`-equivalents) DID land — `home_admin`'s
+>   `join-channel` / `join-hashtag-channel` actions. The canonical surface
+>   is the README "The surface" table and `src/agent/tools.ts::TOOL_NAMES`.
+> - **§8.5 (command tiers)** quotes a 16-command `meshcore-mcp` registry —
+>   the shipped `meshcore-mcp` 0.1.6 carries 48 commands. The tier model
+>   (read / benign / config / sensitive / destructive) is unchanged; the
+>   per-command list is `ADMIN_COMMANDS` in the device-layer package.
+> - **§11 (repository structure)** no longer matches the source tree.
+>   Notable additions / renames: `src/index.ts` is the full entrypoint
+>   (not thin); `src/admin/` is `index.ts` + `audit.ts` + `authz.ts` +
+>   `confirm.ts` + `policy.ts`; `src/agent/` includes `bootstrap.ts`,
+>   `managed-session.ts`, `memory.ts`, `prompt.ts`, `tools.ts`,
+>   `tool-executors.ts`, `tool-summaries.ts`; `scripts/supervisor.ts`
+>   exists as the watch-mode wrapper. Tree walks should use the current
+>   source.
 
 ---
 

@@ -836,9 +836,8 @@ async function handleHomeAdmin(
   // kind === "admin" — dispatch through the upstream admin tool, keyed on
   // the home node name. The dryRun flag is honored when supplied (the
   // schema permits it via the open `params` object; absent ⇒ live call).
-  const dryRun = readBoolProp(parsed.raw, "dryRun");
   const result = await mcp.admin(homeNodeName, parsed.action, params, {
-    dryRun,
+    dryRun: parsed.dryRun,
   });
   return { content: summarizeAdminResult(result) };
 }
@@ -1099,12 +1098,6 @@ function readProp(input: unknown, key: string): unknown {
   return (input as Record<string, unknown>)[key];
 }
 
-/** Pull a boolean prop off an input object, or `undefined` when absent. */
-function readBoolProp(input: unknown, key: string): boolean | undefined {
-  const v = readProp(input, key);
-  return typeof v === "boolean" ? v : undefined;
-}
-
 interface RecentActivityParse {
   /** Resolved cutoff in injected-clock ms, or undefined for "all retained". */
   cutoff?: number;
@@ -1297,19 +1290,19 @@ function parseRemoteAdminInput(input: unknown): RemoteAdminParse {
 interface HomeAdminParse {
   action: string;
   params: Record<string, unknown>;
-  /** The full raw input object — used to read `dryRun` for `kind: "admin"` actions. */
-  raw: unknown;
+  /** `dryRun` flag from the input; undefined ⇒ live call. */
+  dryRun?: boolean;
   error?: string;
 }
 
 function parseHomeAdminInput(input: unknown): HomeAdminParse {
   const action = readProp(input, "action");
   const params = readProp(input, "params");
+  const dryRun = readProp(input, "dryRun");
   if (typeof action !== "string" || action.trim() === "") {
     return {
       action: "",
       params: {},
-      raw: input,
       error:
         "`action` is required — see the home admin action catalogue in your system prompt",
     };
@@ -1321,14 +1314,20 @@ function parseHomeAdminInput(input: unknown): HomeAdminParse {
     return {
       action: "",
       params: {},
-      raw: input,
       error: "`params` must be an object when present",
+    };
+  }
+  if (dryRun !== undefined && typeof dryRun !== "boolean") {
+    return {
+      action: "",
+      params: {},
+      error: "`dryRun` must be a boolean when present",
     };
   }
   return {
     action: action.trim(),
     params: (params as Record<string, unknown> | undefined) ?? {},
-    raw: input,
+    dryRun,
   };
 }
 

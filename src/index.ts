@@ -727,14 +727,18 @@ export async function main(): Promise<BootHandles> {
       `remote=${remoteAdminCatalogue.split("\n").length} commands`,
   );
 
-  // Read the home node's advertised name once at startup — the
-  // {@link createAdminPolicy} uses it to match the home node against an
-  // explicit `"home"`/by-name entry in `adminPolicy` (PRD §8.6 — "the home
-  // node is an implicit, always-present entry"), and `home_admin` keys its
-  // upstream `admin` dispatch on this name. A separate `surveyMesh()`
-  // keeps M5's bridge home-pubkey discovery unchanged.
+  // Read the home node's advertised name + public key once at startup.
+  // {@link createAdminPolicy} uses the name to match the home node against
+  // an explicit `"home"`/by-name entry in `adminPolicy` (PRD §8.6 — "the
+  // home node is an implicit, always-present entry"); `home_admin` keys
+  // its upstream `admin` dispatch on the same name; and the {@link Bridge}
+  // takes the public key for §5.4 layer-2 self-echo filtering. One survey
+  // covers all three — `Bridge.start` accepts a pre-resolved `homePublicKey`
+  // and skips its own fallback survey when supplied.
   logger.info("reading home node identity for M8 admin gating");
-  const homeNodeName = await mcp.surveyMesh().then((s) => s.home.name);
+  const survey = await mcp.surveyMesh();
+  const homeNodeName = survey.home.name;
+  const homePublicKey = survey.home.publicKey;
 
   const { tools, executor } = createTools({
     mcp,
@@ -895,15 +899,13 @@ export async function main(): Promise<BootHandles> {
   });
 
   // M8: compose the admin authorization wrap around the M3 facade executor
-  // (PRD §8). M8 **replaces** the M7 `withConfirmation` wrap in the
-  // production chain — this wrap intercepts every `admin_command` call,
-  // classifies tier via `ADMIN_COMMANDS`, resolves §8.4 turn authority,
-  // looks up §8.6 per-node policy, and routes through allow / confirm /
-  // reject paths with an audit record on every outcome. M7's
-  // {@link withConfirmation} module stays (its `Confirmer` /
-  // `PreviewBuilder` / `LoggingPermissiveConfirmer` interfaces are reused
-  // here), but `withConfirmation` itself is no longer wrapped onto the
-  // production executor.
+  // (PRD §8). The wrap intercepts every gated call, classifies tier via
+  // the home / remote registry, resolves §8.4 turn authority, looks up
+  // §8.6 per-node policy, and routes through allow / confirm / reject
+  // paths with an audit record on every outcome. The `Confirmer` /
+  // `PreviewBuilder` / `LoggingPermissiveConfirmer` seams in
+  // `src/confirm.ts` are the M7 mechanism's surviving primitives — the
+  // wrap composes them rather than rebuilding the confirmation flow.
   const guardedExecutor = withAdminAuthz(executor, {
     policy: adminPolicy,
     adminChannelIdx,
@@ -1199,6 +1201,7 @@ export async function main(): Promise<BootHandles> {
     clock,
     sink: coalescer,
     supervisor,
+    homePublicKey,
     // Observability: one `inbound` event per filter-survivor inbound event.
     onInboundEvent: (event) => {
       logger.event("inbound", inboundEventFields(event));

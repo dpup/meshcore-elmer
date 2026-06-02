@@ -217,6 +217,24 @@ describe("createLogger — JSON mode", () => {
     });
   });
 
+  it("audit: envelope ts/source/level win over record-supplied fields", () => {
+    const { logger, lines } = makeLogger("json");
+    // AdminAuditRecord carries its own epoch-ms `ts` — would clobber the
+    // ISO envelope ts if the spread order were inverted.
+    logger.audit({
+      ts: 999_999,
+      source: "evil",
+      level: "error",
+      command: "reboot",
+    });
+    expect(JSON.parse(lines[0] ?? "")).toEqual({
+      ts: FIXED_ISO,
+      source: "meshcore-elmer-audit",
+      level: "info",
+      command: "reboot",
+    });
+  });
+
   it("every line is a single valid JSON object", () => {
     const { logger, lines } = makeLogger("json");
     logger.info("a");

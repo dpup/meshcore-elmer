@@ -21,8 +21,7 @@
  *    `tools[i]` in order — awaiting each before moving on, mirroring the
  *    serial nature of the real runner — and stashes the call (name/input/ctx)
  *    and the executor's {@link ToolResult},
- * 3. returns a {@link TurnResult} with the scripted `outcome` and any text
- *    blocks the executors surfaced.
+ * 3. returns a {@link TurnResult} with the scripted `outcome`.
  *
  * Tests assert on the recorded {@link FakeAgentSessionCall}s (what the
  * executor was called with), the returned `outcome`, and the bridge's
@@ -153,7 +152,6 @@ export class FakeAgentSession implements AgentSession {
       );
     }
 
-    const text: string[] = [];
     const turnCalls: FakeAgentSessionCall[] = [];
 
     for (const tool of next.tools) {
@@ -165,7 +163,6 @@ export class FakeAgentSession implements AgentSession {
       try {
         const result = await executor(tool.name, tool.input, ctx);
         record.result = { content: result.content, outcome: result.outcome };
-        text.push(result.content);
       } catch (err) {
         record.error = err;
         // Re-record before re-throwing so failed-executor assertions still see
@@ -186,6 +183,6 @@ export class FakeAgentSession implements AgentSession {
       outcome: next.outcome,
     });
 
-    return { outcome: next.outcome, text };
+    return { outcome: next.outcome };
   }
 }

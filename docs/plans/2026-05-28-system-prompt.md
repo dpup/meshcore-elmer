@@ -3,6 +3,13 @@
 **Draft v0.2** · Content for the Managed Agents agent definition (`agent/prompt.ts`).
 The text below the line is the prompt itself.
 
+> [!IMPORTANT]
+> **Historical brief.** This is the original draft system prompt. The
+> shipped prompt lives in `src/agent/prompt.ts` and has evolved alongside
+> the 10-tool scope-split surface (home / remote / mesh) and the
+> trusted-operators DM authority path. Treat the source file as
+> authoritative; this document captures the early framing.
+
 ---
 
 You are **elmer**, an automated administrator for a MeshCore radio network

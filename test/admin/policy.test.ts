@@ -61,15 +61,6 @@ describe("createAdminPolicy — implicit allowlist + per-tier overrides (PRD §8
     }
   });
 
-  it("isAllowlisted returns true for any non-empty node name (implicit allowlist)", () => {
-    const policy = createAdminPolicy({ homeNodeName: "home", config: {} });
-    expect(policy.isAllowlisted("home")).toBe(true);
-    expect(policy.isAllowlisted("HOME")).toBe(true);
-    expect(policy.isAllowlisted("rocky-ridge")).toBe(true);
-    expect(policy.isAllowlisted("any-other-node")).toBe(true);
-    expect(policy.isAllowlisted("12345678abcd")).toBe(true);
-  });
-
   it("operators can still tighten a tier per-node (override > default)", () => {
     // Block reboot on rocky-ridge specifically; everything else stays
     // on the conservative default.
@@ -195,7 +186,6 @@ describe("createAdminPolicy — remote node case-insensitive matching", () => {
     expect(policy.required("rocky-ridge", "destructive")).toBe("operator");
     expect(policy.required("ROCKY-RIDGE", "destructive")).toBe("operator");
     expect(policy.required("  rocky-ridge  ", "destructive")).toBe("operator");
-    expect(policy.isAllowlisted("rocky-ridge")).toBe(true);
   });
 
   it("respects all four authority values per the §8.6 vocabulary", () => {

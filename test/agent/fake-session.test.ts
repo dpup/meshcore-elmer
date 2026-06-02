@@ -86,11 +86,12 @@ describe("FakeAgentSession — scripted deterministic replay (M2)", () => {
       decision: "reply",
       reason: "responded to direct query",
     });
-    // And the executor's content was threaded through to `text` in call order.
-    expect(result.text).toEqual(["home node ok", "queued for transmit"]);
-
     // The fake's internal log mirrors what the executor saw — same shape on
     // both surfaces, available for richer downstream assertions.
+    expect(fake.calls.map((c) => c.result?.content)).toEqual([
+      "home node ok",
+      "queued for transmit",
+    ]);
     expect(fake.calls.map((c) => c.name)).toEqual([
       "home_status",
       "send_mesh_message",
