@@ -366,6 +366,14 @@ async function main(): Promise<void> {
     lastRestartMode = "fresh";
     lastRestartAt = child.startedAt;
   }
+  // Flagged when we're killing the current child on purpose (a touchfile
+  // restart, or a supervisor SIGINT/SIGTERM). The crash-watcher attached
+  // to each child reads it before firing the "exited unexpectedly"
+  // banner so a planned SIGTERM doesn't get flagged as a crash. Cleared
+  // when a NEW child is spawned — so a planned exit is correctly
+  // suppressed for the dying child, but the new child's crash detector
+  // starts fresh.
+  let plannedExitForCurrentChild = false;
 
   const buildState = (): SupervisorState => ({
     pid: process.pid,
@@ -385,6 +393,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    plannedExitForCurrentChild = true;
     const sigBanner = `\nsupervisor: ${signal} received; stopping child\n`;
     process.stderr.write(sigBanner);
     appendLog(sigBanner);
@@ -416,6 +425,16 @@ async function main(): Promise<void> {
       code: exitInfo.code,
       signal: exitInfo.signal,
     };
+    // Planned-exit suppression: if we SIGTERM'd this child on purpose
+    // (touchfile restart or supervisor signal), skip the "unexpectedly"
+    // banner. The exit was the whole point. The flag is set right
+    // before `stopChild()` and cleared when a NEW child is spawned, so
+    // the read here sees `true` for the dying child and `false` for
+    // any future child that crashes on its own.
+    if (plannedExitForCurrentChild) {
+      writeState({ ...buildState(), child_pid: null });
+      return;
+    }
     const banner =
       `\n=== supervisor: child exited unexpectedly ` +
       `code=${exitInfo.code} signal=${exitInfo.signal ?? "none"} ` +
@@ -437,6 +456,9 @@ async function main(): Promise<void> {
     process.stderr.write(restartBanner);
     appendLog(restartBanner);
     if (childAlive) {
+      // Mark the impending exit as planned so the crash-watcher attached
+      // to this child skips its "exited unexpectedly" banner.
+      plannedExitForCurrentChild = true;
       const exitInfo = await stopChild(child);
       lastChildExit = {
         at: new Date().toISOString(),
@@ -446,6 +468,9 @@ async function main(): Promise<void> {
     }
     rotateCurrentLog();
     child = spawnChild({ fresh: mode === "fresh" });
+    // Clear the flag for the new child — if IT crashes on its own, the
+    // crash-watcher should fire normally.
+    plannedExitForCurrentChild = false;
     childAlive = true;
     restartCount += 1;
     lastRestartAt = child.startedAt;

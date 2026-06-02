@@ -1243,20 +1243,77 @@ export async function main(): Promise<BootHandles> {
 
 // Run when invoked directly (not when imported, e.g. by tests).
 if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch((err: unknown) => {
-    if (err instanceof ConfigError) {
-      // Pre-logger failure path: config didn't load, so we don't yet
-      // know whether the operator wants text or JSON output. Use the
-      // raw stderr.write fallback — the message is short and self-
-      // describing.
-      process.stderr.write(`config error: ${err.message}\n`);
-    } else {
-      // Same fallback for any other pre/post-logger fatal — the logger
-      // may or may not exist depending on how far boot got, so emit a
-      // plain stderr line.
-      const detail = err instanceof Error ? err.stack ?? err.message : String(err);
-      process.stderr.write(`meshcore-elmer: fatal: ${detail}\n`);
+  // Lifecycle: register signal handlers BEFORE main() so a signal that
+  // arrives mid-boot is captured. Without these handlers SIGTERM /
+  // SIGINT use the runtime's default action (immediate process exit) —
+  // `BootHandles.shutdown()` never runs, `mcp.close()` is never called,
+  // and the meshcore-mcp subprocess is left to detect EOF on stdio
+  // (which it may or may not do promptly). On a supervisor restart
+  // that orphaned subprocess can keep its TCP connection to the device
+  // alive long enough to compete with the next spawn's connection,
+  // producing a "device disconnected / reconnected" flap loop where
+  // neither process makes progress. Calling `shutdown()` on signal
+  // guarantees `bridge.stop()` and `mcp.close()` run — which is what
+  // releases the device-side TCP slot cleanly.
+  let bootHandles: BootHandles | undefined;
+  let shuttingDown = false;
+  const cleanExit = (code: number): void => {
+    // `process.exit` from inside a Promise then-handler still waits
+    // for microtasks but not for new I/O; the awaited `shutdown()`
+    // upstream has already drained, so this is safe.
+    process.exit(code);
+  };
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (bootHandles === undefined) {
+      // Signal arrived before main() resolved — boot is mid-flight
+      // and we don't have handles to shut down. Exit immediately;
+      // the partially-bootstrapped resources will be cleaned by the
+      // next run's `cleanupOrphans` pass.
+      process.stderr.write(
+        `supervisor child: ${signal} received during boot; exiting without cleanup\n`,
+      );
+      cleanExit(0);
+      return;
     }
-    process.exitCode = 1;
-  });
+    process.stderr.write(`supervisor child: ${signal} received; shutting down\n`);
+    bootHandles.shutdown().then(
+      () => cleanExit(0),
+      (err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`supervisor child: shutdown error — ${detail}\n`);
+        cleanExit(1);
+      },
+    );
+  };
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  main().then(
+    (handles) => {
+      bootHandles = handles;
+      if (shuttingDown) {
+        // Signal landed during boot AFTER we registered handlers but
+        // BEFORE main() resolved. Honor the signal now: shut down
+        // cleanly even though we only just got the handles.
+        void handles.shutdown().finally(() => cleanExit(0));
+      }
+    },
+    (err: unknown) => {
+      if (err instanceof ConfigError) {
+        // Pre-logger failure path: config didn't load, so we don't
+        // yet know whether the operator wants text or JSON output.
+        // Use the raw stderr.write fallback — the message is short
+        // and self-describing.
+        process.stderr.write(`config error: ${err.message}\n`);
+      } else {
+        // Same fallback for any other pre/post-logger fatal — the
+        // logger may or may not exist depending on how far boot got,
+        // so emit a plain stderr line.
+        const detail = err instanceof Error ? err.stack ?? err.message : String(err);
+        process.stderr.write(`meshcore-elmer: fatal: ${detail}\n`);
+      }
+      cleanExit(1);
+    },
+  );
 }
